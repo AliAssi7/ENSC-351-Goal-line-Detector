@@ -440,10 +440,9 @@ struct Sent {
 
 static Sent sent;
 
-static void checkLeds(int green, int yellow, int red)
+static void checkLeds(int green, int red)
 {
     CHECK(gpio_mock::value("GPIO5") == green);
-    CHECK(gpio_mock::value("GPIO6") == yellow);
     CHECK(gpio_mock::value("GPIO26") == red);
 }
 
@@ -508,7 +507,7 @@ static void testController()
     startController();
 
     // All LEDs off at startup and while monitoring.
-    checkLeds(0, 0, 0);
+    checkLeds(0, 0);
     CHECK(controller::state() == State::Monitoring);
 
     // Live frames are throttled to the preview rate.
@@ -533,15 +532,15 @@ static void testController()
     controller::detected(controller::Source::Camera, 990, 1000);
     CHECK(controller::state() == State::Monitoring && controller::eventId().empty());
     CHECK(sent.count("EVENT") == 0);
-    checkLeds(0, 0, 0);
+    checkLeds(0, 0);
 
-    // Simulate Event: Awaiting Decision with the yellow LED at once.
+    // Simulate Event: Awaiting Decision, both LEDs flashing at once.
     controller::message("REVIEW", 1000);
     std::string id = controller::eventId();
     CHECK(!id.empty() && controller::state() == State::Awaiting);
     CHECK(sent.last("EVENT") == "EVENT " + id + " manual");
     CHECK(sent.last("AWAITING") == "AWAITING " + id + " manual");
-    checkLeds(0, 1, 0);
+    checkLeds(1, 1);
 
     // Repeated clicks do not open another review.
     controller::message("REVIEW", 1010);
@@ -595,10 +594,19 @@ static void testController()
     CHECK(sent.count("EVENT " + id) == 1 && sent.count("AWAITING " + id + " manual") == 1);
     CHECK(sent.count("STATUS") == 1 && sent.count("REPLAY") == 1 && sent.frames.size() == 1);
 
-    // Yellow stays on while the referee takes minutes over it.
-    controller::tick(1000 + 5 * 60 * 1000);
+    // Both LEDs flash together, 500 ms on and 500 ms off, from the moment the
+    // review opened (t = 1000), for as long as the referee takes.
+    controller::tick(1000 + 5 * 60 * 1000 - 1);
+    checkLeds(0, 0);
+    for (long long at = 1000 + 5 * 60 * 1000; at < 1000 + 5 * 60 * 1000 + 3000; at += 10)
+    {
+        controller::tick(at);
+        bool on = (at - 1000) % 1000 < 500;
+        checkLeds(on, on);
+    }
+    controller::tick(1000 + 6 * 60 * 1000);
     CHECK(controller::state() == State::Awaiting);
-    checkLeds(0, 1, 0);
+    checkLeds(1, 1);
     CHECK(blasts() == 0);
 
     // Invalid and stale decisions are ignored.
@@ -608,36 +616,42 @@ static void testController()
     controller::message("DECISION", t);
     controller::message("garbage", t);
     CHECK(controller::state() == State::Awaiting);
-    checkLeds(0, 1, 0);
+    checkLeds(1, 1);
 
-    // Confirm: yellow off, green for 3 s, the whistle once.
+    // Confirm: flashing stops, green alone for 3 s, the whistle once.
     controller::message("DECISION " + id + " GOAL", t);
-    checkLeds(1, 0, 0);
+    checkLeds(1, 0);
     CHECK(controller::state() == State::Goal && buzzer::active());
     controller::message("DECISION " + id + " GOAL", t + 100);
     controller::message("DECISION " + id + " NO_GOAL", t + 100);
-    checkLeds(1, 0, 0);
+    checkLeds(1, 0);
     CHECK(blasts() == 3);
     controller::tick(t + 2990);
-    checkLeds(1, 0, 0);
+    checkLeds(1, 0);
     CHECK(controller::state() == State::Goal);
     controller::tick(t + 3000);
-    checkLeds(0, 0, 0);
+    checkLeds(0, 0);
     CHECK(controller::state() == State::Monitoring);
 
-    // Reject: yellow off, red for 3 s, no sound.
+    // Reject: flashing stops, red alone for 3 s, no sound.
     t += 10000;
     controller::message("REVIEW", t);
     std::string manual = controller::eventId();
     CHECK(manual != id);
-    checkLeds(0, 1, 0);
-    controller::message("DECISION " + manual + " NO_GOAL", t + 100);
-    checkLeds(0, 0, 1);
+    checkLeds(1, 1);
+    controller::tick(t + 600);
+    checkLeds(0, 0);
+    // Decided during the "off" half of the flash: red comes on at once, alone.
+    controller::message("DECISION " + manual + " NO_GOAL", t + 700);
+    checkLeds(0, 1);
     CHECK(controller::state() == State::NoGoal && !buzzer::active());
-    controller::tick(t + 3090);
-    checkLeds(0, 0, 1);
-    controller::tick(t + 3100);
-    checkLeds(0, 0, 0);
+    controller::tick(t + 1000);
+    controller::tick(t + 1500);
+    checkLeds(0, 1);
+    controller::tick(t + 3690);
+    checkLeds(0, 1);
+    controller::tick(t + 3700);
+    checkLeds(0, 0);
     CHECK(controller::state() == State::Monitoring && blasts() == 3);
 
     // An IR event without the AI camera waits for the referee.
@@ -646,18 +660,18 @@ static void testController()
     std::string ir = controller::eventId();
     CHECK(controller::state() == State::Awaiting);
     CHECK(sent.last("AWAITING") == "AWAITING " + ir + " camera_unavailable");
-    checkLeds(0, 1, 0);
+    checkLeds(1, 1);
 
     // Sensor and camera faults do not change the LEDs.
     controller::setIrStatus("error");
     controller::setCameraStatus("offline");
     controller::tick(t + 100);
-    checkLeds(0, 1, 0);
+    checkLeds(1, 1);
     controller::setIrStatus("ok");
     controller::setCameraStatus("sim");
     controller::message("DECISION " + ir + " NO_GOAL", t + 200);
     controller::tick(t + 3300);
-    checkLeds(0, 0, 0);
+    checkLeds(0, 0);
 
     // Several manual goals in a row: each whistles once, with its own id.
     std::vector<std::string> ids;
@@ -674,12 +688,12 @@ static void testController()
     CHECK(blasts() == 12);
     CHECK(ids[0] != ids[1] && ids[1] != ids[2]);
 
-    // A new review during the green notification: green off, yellow on.
+    // A new review during the green notification: green stops, both flash.
     t += 10000;
     controller::message("REVIEW", t);
     controller::message("DECISION " + controller::eventId() + " GOAL", t);
     controller::message("REVIEW", t + 100);
-    checkLeds(0, 1, 0);
+    checkLeds(1, 1);
     blasts();
 
     // Status heartbeat.
@@ -692,7 +706,7 @@ static void testController()
     // Shutdown while awaiting a decision: every LED and the buzzer off.
     buzzer::cleanup();
     leds::cleanup();
-    checkLeds(0, 0, 0);
+    checkLeds(0, 0);
     CHECK(gpio_mock::value("GPIO25") == 0);
     CHECK(!gpio_mock::isOpen("GPIO25") && !gpio_mock::isOpen("GPIO5") && !gpio_mock::isOpen("GPIO6"));
 
@@ -722,7 +736,7 @@ static void testHybrid()
     CHECK(captures.size() == 1 && captures[0].first == id && captures[0].second == 1000);
     CHECK(controller::state() == State::Evaluating);
     CHECK(sent.last("CAMERA") == "CAMERA " + id + " pending pending");
-    checkLeds(0, 0, 0);
+    checkLeds(0, 0);
 
     // Repeated triggers during the evaluation stay in the same event.
     controller::detected(controller::Source::Ir, t - 500, t + 500);
@@ -744,8 +758,12 @@ static void testHybrid()
     CHECK(sent.last("AUTO") == "AUTO " + id + " ir");
     CHECK(sent.last("CAMERA") == "CAMERA " + id + " confident pending");
     CHECK(sent.last("CONFIDENCE") == "CONFIDENCE " + id + " 6 3 91 -900 100 0");
-    checkLeds(1, 0, 0);
+    checkLeds(1, 0);
     CHECK(blasts() == 3);
+
+    // The same ball still breaking another beam right after the goal is not a second event.
+    controller::detected(controller::Source::Ir, t + 1200, t + 2500);
+    CHECK(controller::state() == State::Goal && sent.count("EVENT") == 1);
 
     // The replay arrives after the decision and is kept for the referee.
     std::vector<camera::FramePtr> clip;
@@ -761,7 +779,7 @@ static void testHybrid()
     CHECK(sent.last("CAMERA") == "CAMERA " + id + " confident ready");
     controller::tick(t + 5100);
     CHECK(controller::state() == State::Monitoring);
-    checkLeds(0, 0, 0);
+    checkLeds(0, 0);
 
     // The referee replays it from the dashboard, with the encoder too.
     sent.clear();
@@ -788,12 +806,12 @@ static void testHybrid()
 
     // Correction to No Goal: red for 3 s, no whistle, only once.
     controller::message("DECISION " + id + " NO_GOAL", t + 7000);
-    checkLeds(0, 0, 1);
+    checkLeds(0, 1);
     CHECK(controller::state() == State::NoGoal);
     controller::tick(t + 10000);
-    checkLeds(0, 0, 0);
+    checkLeds(0, 0);
     controller::message("DECISION " + id + " NO_GOAL", t + 11000);
-    checkLeds(0, 0, 0);
+    checkLeds(0, 0);
     CHECK(controller::state() == State::Monitoring && blasts() == 3);
 
     // Every uncertain answer waits for the referee, with the reason; no sound.
@@ -808,17 +826,17 @@ static void testHybrid()
         t += 20000;
         controller::detected(controller::Source::Ir, t - 1000, t);
         std::string e = controller::eventId();
-        checkLeds(0, 0, 0);
+        checkLeds(0, 0);
         controller::cameraEvidence(e, evidenceOf(u[0]), "pending", t + 1500);
         CHECK(controller::state() == State::Awaiting);
         CHECK(sent.last("AWAITING") == "AWAITING " + e + " " + u[1]);
-        checkLeds(0, 1, 0);
+        checkLeds(1, 1);
 
         // Late evidence cannot overturn it into an automatic goal.
         controller::cameraEvidence(e, confident, "ready", t + 2000);
         CHECK(controller::state() == State::Awaiting && sent.count("AUTO " + e) == 0);
         controller::message("DECISION " + e + " NO_GOAL", t + 60000);
-        checkLeds(0, 0, 1);
+        checkLeds(0, 1);
         controller::tick(t + 63000);
     }
     CHECK(blasts() == 3);
@@ -832,7 +850,7 @@ static void testHybrid()
     controller::tick(t + 8000);
     CHECK(controller::state() == State::Awaiting);
     CHECK(sent.last("AWAITING") == "AWAITING " + slow + " timeout");
-    checkLeds(0, 1, 0);
+    checkLeds(1, 1);
     controller::message("DECISION " + slow + " GOAL", t + 9000);
     CHECK(blasts() == 6);
     controller::tick(t + 12000);
@@ -850,7 +868,7 @@ static void testHybrid()
     controller::setCameraStatus("offline");
     controller::detected(controller::Source::Ir, t - 1000, t);
     CHECK(sent.last("AWAITING") == "AWAITING " + controller::eventId() + " camera_unavailable");
-    checkLeds(0, 1, 0);
+    checkLeds(1, 1);
     controller::message("DECISION " + controller::eventId() + " NO_GOAL", t + 100);
     controller::tick(t + 3100);
     controller::setCameraStatus("yolo");
@@ -869,9 +887,9 @@ static void testHybrid()
     std::string manual = controller::eventId();
     controller::cameraEvidence(manual, confident, "pending", t + 1500);
     CHECK(controller::state() == State::Awaiting && sent.count("AUTO " + manual) == 0);
-    checkLeds(0, 1, 0);
+    checkLeds(1, 1);
     controller::message("DECISION " + manual + " GOAL", t + 5000);
-    checkLeds(1, 0, 0);
+    checkLeds(1, 0);
     CHECK(blasts() == 9);
 
     // A correction for an older automatic goal is ignored once a new one exists.
@@ -883,7 +901,7 @@ static void testHybrid()
     CHECK(sent.last("AUTO") == "AUTO " + second + " ir" && blasts() == 12);
     controller::tick(t + 5000);
     controller::message("DECISION " + id + " NO_GOAL", t + 6000);
-    checkLeds(0, 0, 0);
+    checkLeds(0, 0);
 
     controller::setCaptureHook(nullptr);
     buzzer::cleanup();
@@ -1056,32 +1074,39 @@ static void testLeds()
 {
     gpio_mock::reset();
     CHECK(leds::init());
-    checkLeds(0, 0, 0);
+    checkLeds(0, 0);
 
     // Only one LED at a time.
     CHECK(leds::show(leds::Color::Green));
-    checkLeds(1, 0, 0);
-    CHECK(leds::show(leds::Color::Yellow));
-    checkLeds(0, 1, 0);
+    checkLeds(1, 0);
+    CHECK(leds::show(leds::Color::Both));
+    checkLeds(1, 1);
     CHECK(leds::show(leds::Color::Red));
-    checkLeds(0, 0, 1);
+    checkLeds(0, 1);
     CHECK(leds::show(leds::Color::Off));
-    checkLeds(0, 0, 0);
+    checkLeds(0, 0);
 
     // A write failure is reported.
-    gpio_mock::setBroken("GPIO6", true);
-    CHECK(!leds::show(leds::Color::Yellow));
-    gpio_mock::setBroken("GPIO6", false);
+    gpio_mock::setBroken("GPIO26", true);
+    CHECK(!leds::show(leds::Color::Both));
+    gpio_mock::setBroken("GPIO26", false);
     leds::cleanup();
-    checkLeds(0, 0, 0);
-    CHECK(!gpio_mock::isOpen("GPIO5") && !gpio_mock::isOpen("GPIO6") && !gpio_mock::isOpen("GPIO26"));
+    checkLeds(0, 0);
+    CHECK(!gpio_mock::isOpen("GPIO5") && !gpio_mock::isOpen("GPIO26"));
 
-    // One missing LED does not disable the others.
+    // GPIO6 (the old yellow LED) is not needed any more.
+    gpio_mock::reset();
+    gpio_mock::setBroken("GPIO6", true);
+    CHECK(leds::init());
+    CHECK(!gpio_mock::isOpen("GPIO6"));
+    leds::cleanup();
+
+    // One missing LED does not disable the other.
     gpio_mock::reset();
     gpio_mock::setBroken("GPIO26", true);
     CHECK(!leds::init());
-    CHECK(leds::show(leds::Color::Yellow));
-    CHECK(gpio_mock::value("GPIO6") == 1 && gpio_mock::value("GPIO5") == 0);
+    CHECK(leds::show(leds::Color::Both));
+    CHECK(gpio_mock::value("GPIO5") == 1);
     leds::cleanup();
     gpio_mock::reset();
 }
@@ -1139,6 +1164,30 @@ static void testIrThread()
     auto onStatus = [&](const std::string& s) { std::lock_guard<std::mutex> l(m); statuses.push_back(s); };
     auto last = [&] { std::lock_guard<std::mutex> l(m); return statuses.empty() ? "" : statuses.back(); };
 
+    // By default all three beams are used.
+    gpio_mock::reset();
+    CHECK(sensors::start({}, onGoal, onStatus));
+    sleepMs(50);
+    CHECK(last() == "ok");
+    CHECK(gpio_mock::isOpen("GPIO18") && gpio_mock::isOpen("GPIO23") && gpio_mock::isOpen("GPIO24"));
+
+    // A ball breaking all three beams one after another is one goal.
+    gpio_mock::setInput("GPIO18", 0);
+    sleepMs(60);
+    gpio_mock::setInput("GPIO23", 0);
+    sleepMs(60);
+    gpio_mock::setInput("GPIO24", 0);
+    sleepMs(60);
+    gpio_mock::setInput("GPIO18", 1);
+    gpio_mock::setInput("GPIO23", 1);
+    gpio_mock::setInput("GPIO24", 1);
+    sleepMs(1100);
+    CHECK(goals == 1);
+    sleepMs(1200);
+    CHECK(goals == 1);
+    sensors::stop();
+    goals = 0;
+
     // GPIO18 unavailable: the other two still detect, and the status says degraded.
     gpio_mock::reset();
     gpio_mock::setBroken("GPIO18", true);
@@ -1188,9 +1237,9 @@ static void testIrThread()
 static void testPinsDistinct()
 {
     std::vector<std::string> all = {pins::kEncoderA, pins::kEncoderB, pins::kEncoderButton,
-                                    pins::kLedGreen, pins::kLedYellow, pins::kLedRed, pins::kBuzzer};
+                                    pins::kLedGreen, pins::kLedRed, pins::kBuzzer};
     all.insert(all.end(), std::begin(pins::kIrBeams), std::end(pins::kIrBeams));
-    CHECK(all.size() == 10 && std::string(pins::kLedYellow) == "GPIO6");
+    CHECK(all.size() == 9 && std::find(all.begin(), all.end(), "GPIO6") == all.end());
     std::sort(all.begin(), all.end());
     CHECK(std::adjacent_find(all.begin(), all.end()) == all.end());
 }
@@ -1798,7 +1847,7 @@ static void testControllerWithGoalCam()
     std::string id = controller::eventId();
     CHECK(captures.size() == 1 && captures[0] == id);
     CHECK(sent.count("EVENT " + id + " ir") == 1 && sent.last("CAMERA") == "CAMERA " + id + " pending pending");
-    checkLeds(0, 0, 0);
+    checkLeds(0, 0);
 
     controller::tick(10000);
     CHECK(sent.last("REPLAY") == "REPLAY " + id + " 0 0 0 0");
@@ -1809,7 +1858,7 @@ static void testControllerWithGoalCam()
     controller::cameraEvidence(id, evidenceOf("seen"), "pending", 10000);
     CHECK(sent.last("CAMERA") == "CAMERA " + id + " seen pending" && sent.count("CAMERA") == 2);
     CHECK(sent.last("AWAITING") == "AWAITING " + id + " unverified");
-    checkLeds(0, 1, 0);
+    checkLeds(1, 1);
 
     std::vector<camera::FramePtr> clip;
     for (int i = 0; i < 8; ++i)
@@ -1854,7 +1903,7 @@ static void testControllerWithGoalCam()
     CHECK(sent.count("EVENT " + id) == 1 && sent.last("CAMERA") == "CAMERA " + id + " seen ready");
 
     controller::message("DECISION " + id + " GOAL", 21000);
-    checkLeds(1, 0, 0);
+    checkLeds(1, 0);
     sent.clear();
     controller::cameraEvidence(id, evidenceOf("missed"), "pending", 21005);
     controller::cameraClip(id, clip, 10);

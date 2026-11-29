@@ -23,8 +23,9 @@ referee can overturn an automatic goal.
 1. A broken IR beam that is clear again 1 s later opens an event (**Evaluating Evidence**).
 2. `true_goal` sends `goal` to goal_cam.py over UDP; goal_cam.py saves a replay clip
    and reports what the model saw around the trigger.
-3. The decision follows the table below. **Awaiting Decision** lights the yellow LED
-   until the referee clicks **Confirm Goal** or **No Goal**, however long that takes.
+3. The decision follows the table below. In **Awaiting Decision** the green and red LEDs
+   flash together until the referee clicks **Confirm Goal** or **No Goal**, however long
+   that takes.
 4. The replay can be stepped through with the website controls or the encoder.
 5. The system returns to monitoring and live video.
 
@@ -41,12 +42,18 @@ not measured accuracy; they are constants at the top of `src/goalcam.cpp`:
 `kMinBallMovePx` (40: a ball lying still elsewhere in view is not the one that broke
 the beam), and the window from 1.5 s before to 1 s after the beam break.
 
-| State | Green | Yellow | Red | Buzzer |
-|---|---|---|---|---|
-| Monitoring, Evaluating Evidence | off | off | off | silent |
-| Awaiting Decision (incl. Simulate Event) | off | **on until decided** | off | silent |
-| Goal (automatic or referee) | **3 s** | off | off | whistle once |
-| No Goal (referee, or a corrected automatic goal) | off | off | **3 s** | silent |
+| State | Green LED | Red LED | Buzzer |
+|---|---|---|---|
+| Startup, Monitoring, Evaluating Evidence | off | off | silent |
+| Awaiting Decision (incl. Simulate Event) | **flashing** | **flashing** | silent |
+| Goal (automatic or referee) | **on 3 s** | off | whistle once |
+| No Goal (referee, or a corrected automatic goal) | off | **on 3 s** | silent |
+| Shutdown | off | off | silent |
+
+While awaiting a decision both LEDs turn on together for 500 ms and off together for
+500 ms (`kFlashMs` in `src/controller.cpp`), with no time limit. A decision stops the
+flashing at once. This is the only time both LEDs are on together. The dashboard still
+shows Awaiting Decision in yellow.
 
 After an automatic goal, the review card offers **Review Replay** (the goal's saved
 clip, with the encoder) and **Correct to No Goal** (same history entry, one goal less,
@@ -58,8 +65,8 @@ program that starts goal_cam.py, so only one process ever owns the webcam.
 ## Hardware
 
 BeagleY-AI, USB webcam, three IR break-beam pairs, rotary encoder module with push
-button (3.3 V), green, yellow and red LEDs (each through a 330 Ω resistor to its
-GPIO, cathode to common ground), passive buzzer switched by an NPN transistor.
+button (3.3 V), green and red LEDs (each through a 330 Ω resistor to its GPIO,
+cathode to common ground), passive buzzer switched by an NPN transistor.
 All signals are 3.3 V.
 
 | Component | GPIO | Header pin |
@@ -68,7 +75,6 @@ All signals are 3.3 V.
 | Encoder DT / B | GPIO17 | 11 |
 | Encoder SW | GPIO27 | 13 |
 | Green LED | GPIO5 | 29 |
-| Yellow LED | GPIO6 | 31 |
 | Red LED | GPIO26 | 37 |
 | Passive buzzer (via NPN) | GPIO25 | 22 |
 | IR sensor 1 | GPIO18 | 12 |
@@ -118,9 +124,9 @@ cmake --build build/board -j4
 Then, with `LAPTOP_IP` replaced by the laptop's address:
 
 ```bash
-./build/board/true_goal --server LAPTOP_IP --skip-ir 18     # the two working sensors (GPIO23, GPIO24)
-./build/board/true_goal --server LAPTOP_IP                  # all IR sensors
+./build/board/true_goal --server LAPTOP_IP                  # normal use: all three IR sensors
 ./build/board/true_goal --server LAPTOP_IP --no-ir          # manual testing: Simulate Event only
+./build/board/true_goal --server LAPTOP_IP --skip-ir 18     # troubleshooting: leave out a faulty sensor (list: 18,23)
 ```
 
 `true_goal` starts goal_cam.py itself; do not start it separately. Stop with **Ctrl+C**
@@ -130,7 +136,7 @@ lines and stops goal_cam.py, which frees the webcam.
 ## Hardware tests (on the board, with true_goal stopped)
 
 ```bash
-./build/board/true_goal --test-leds      # green, yellow, red for 2 s each, then all off
+./build/board/true_goal --test-leds      # green 2 s, red 2 s, both flashing 4 s, then off
 ./build/board/true_goal --test-buzzer    # plays the goal whistle once
 ./build/board/true_goal --test-encoder   # prints CLOCKWISE / COUNTERCLOCKWISE / BUTTON PRESSED, Ctrl+C to stop
 ./build/board/true_goal --check-avi /root/ball/replays/FILE.avi   # a saved replay is readable
@@ -213,7 +219,7 @@ npm test
 | `UDP port 5005 is in use` | A goal_cam.py started by hand is still running: `pkill -f goal_cam.py`. |
 | IR status Degraded | One sensor is missing or blocked for over 5 s; the board terminal names it. Fix it or use `--skip-ir`. |
 | Every IR event says "unverified" | `/root/ball/goal_cam.py` is an older copy without the EVIDENCE line: copy `camera/goal_cam.py` (see above). |
-| Yellow LED never lights | Run `--test-leds`; check the LED on GPIO6 / pin 31 and its polarity. |
+| An LED never lights | Run `--test-leds`; check the LED, its resistor and polarity (green GPIO5 / pin 29, red GPIO26 / pin 37). |
 | Encoder direction reversed | Swap `kEncoderA` and `kEncoderB` in `include/pins.h` and rebuild. |
 | `GPIO line GPIOxx not found` | Run `gpioinfo` and check the line names; `include/pins.h` also accepts `"gpiochipN:line"`. |
 

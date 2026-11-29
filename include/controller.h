@@ -15,8 +15,9 @@
 //    LEDs off, while goal_cam.py checks the camera footage around the break.
 //  - Confident, event-correlated YOLO evidence: automatic Goal.
 //  - Anything else (no ball, low confidence, too little footage, camera
-//    unavailable, no answer within 8 s): Awaiting, yellow LED until the
-//    referee decides. No ball is never an automatic No Goal.
+//    unavailable, no answer within 8 s): Awaiting, green and red LEDs flash
+//    together (500 ms on, 500 ms off) until the referee decides. No ball is
+//    never an automatic No Goal.
 //  - Manual reviews (Simulate Event) always wait for the referee.
 //  - The camera alone never opens an event.
 // Goal: green 3 s and the whistle. No Goal: red 3 s. Then Monitoring.

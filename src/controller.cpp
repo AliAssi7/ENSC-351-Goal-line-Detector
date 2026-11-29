@@ -14,6 +14,8 @@ namespace controller {
 
 // How long the green (goal) or red (no goal) LED stays on after a decision.
 static const long long kNotifyMs = 3000;
+// Awaiting Decision: both LEDs on for this long, then off for this long, until decided.
+static const long long kFlashMs = 500;
 // An IR event with no final camera answer by then waits for the referee.
 static const long long kEvidenceTimeoutMs = 8000;
 // Another source within this time joins the same event.
@@ -49,6 +51,8 @@ static bool viewing = false;
 static long long notifyUntil = 0;
 static leds::Color ledColor = leds::Color::Off;
 static long long ledOffAt = 0;
+static bool flashing = false;
+static long long flashStartMs = 0;
 
 static std::string cameraStatus = "starting";
 static std::string irStatus = "offline";
@@ -139,19 +143,28 @@ static void sendCamera(const std::string& id)
     }
 }
 
-// Green or red lights for kNotifyMs; yellow stays on until a decision.
+// Green or red lights for kNotifyMs; showing anything stops the Awaiting flash.
 static void showLeds(leds::Color color, long long nowMs)
 {
+    flashing = false;
     leds::show(color);
     ledColor = color;
     ledOffAt = nowMs + kNotifyMs;
+}
+
+// Both LEDs flash together until the referee decides (driven by tick()).
+static void startFlash(long long nowMs)
+{
+    showLeds(leds::Color::Both, nowMs);
+    flashing = true;
+    flashStartMs = nowMs;
 }
 
 static void await(const std::string& reason, long long nowMs)
 {
     current = State::Awaiting;
     awaitingReason = reason;
-    showLeds(leds::Color::Yellow, nowMs);
+    startFlash(nowMs);
     send("AWAITING " + currentId + " " + reason);
 }
 
@@ -482,6 +495,16 @@ void tick(long long nowMs)
 
     if ((ledColor == leds::Color::Green || ledColor == leds::Color::Red) && nowMs >= ledOffAt)
         showLeds(leds::Color::Off, nowMs);
+
+    if (flashing)
+    {
+        leds::Color phase = (nowMs - flashStartMs) / kFlashMs % 2 == 0 ? leds::Color::Both : leds::Color::Off;
+        if (phase != ledColor)
+        {
+            leds::show(phase);
+            ledColor = phase;
+        }
+    }
 
     std::string status = std::string("STATUS ") + stateName(current) + " " +
                          cameraStatus + " " + irStatus + " " +

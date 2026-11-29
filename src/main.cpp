@@ -175,13 +175,19 @@ static int testLeds()
     ok &= leds::show(leds::Color::Green);
     sleepMs(2000);
 
-    std::cout << "Yellow LED (" << pins::kLedYellow << ") on for 2 s\n";
-    ok &= leds::show(leds::Color::Yellow);
-    sleepMs(2000);
-
     std::cout << "Red LED (" << pins::kLedRed << ") on for 2 s\n";
     ok &= leds::show(leds::Color::Red);
     sleepMs(2000);
+
+    // The Awaiting Decision pattern: both on 500 ms, both off 500 ms.
+    std::cout << "Both LEDs flashing together for 4 s\n";
+    for (int i = 0; i < 4; ++i)
+    {
+        ok &= leds::show(leds::Color::Both);
+        sleepMs(500);
+        ok &= leds::show(leds::Color::Off);
+        sleepMs(500);
+    }
 
     ok &= leds::show(leds::Color::Off);
     leds::cleanup();
@@ -237,7 +243,7 @@ static void usage()
         "  --server HOST         computer running server.js (required)\n"
         "  --port N              board port on the server (default 4000)\n"
         "  --no-ir               do not run the IR sensors\n"
-        "  --skip-ir 18[,23]     do not use these IR sensors (GPIO numbers)\n"
+        "  --skip-ir 18[,23]     troubleshooting: leave out these IR sensors (GPIO numbers)\n"
         "\n"
         "Camera (default: the YOLO camera program goal_cam.py):\n"
         "  --goalcam-dir DIR     folder with goal_cam.py (default /root/ball)\n"
@@ -246,7 +252,7 @@ static void usage()
         "  --stream-port N       its MJPEG web port shown on the dashboard (default 8080)\n"
         "  --no-camera           run without any camera\n"
         "  --check-avi FILE      check that a goal_cam.py replay clip can be read, then exit\n"
-        "  --test-leds           light green, yellow, then red, for 2 s each and exit\n"
+        "  --test-leds           green 2 s, red 2 s, both flashing 4 s, then off\n"
         "  --test-buzzer         play the goal whistle once and exit\n"
         "  --test-encoder        print encoder turns and presses until Ctrl+C\n"
         "\n"
