@@ -13,11 +13,14 @@
 // Hybrid decision policy (sensor fusion, not proof the whole ball crossed):
 //  - IR (beam broken, back on within 1 s) opens an event: Evaluating,
 //    LEDs off, while goal_cam.py checks the camera footage around the break.
-//  - Confident, event-correlated YOLO evidence: automatic Goal.
+//  - A confident YOLO ball wholly inside the calibrated goal zone after the
+//    beam broke (see goalcam::evaluate): automatic Goal.
 //  - Anything else (no ball, low confidence, too little footage, camera
 //    unavailable, no answer within 8 s): Awaiting, green and red LEDs flash
 //    together (500 ms on, 500 ms off) until the referee decides. No ball is
 //    never an automatic No Goal.
+//  - An IR beam blocked for 1 s (ball held on the line, a player) opens an
+//    event that waits for the referee straight away, with a replay.
 //  - Manual reviews (Simulate Event) always wait for the referee.
 //  - The camera alone never opens an event.
 // Goal: green 3 s and the whistle. No Goal: red 3 s. Then Monitoring.
@@ -40,6 +43,9 @@ void init(SendText sendText, SendFrame sendFrame, int liveFps);
 void resync();
 
 void detected(Source source, long long triggerMs, long long nowMs);
+
+// An IR beam stayed blocked for 1 s: Awaiting Decision ("beam_blocked").
+void beamHeld(long long brokenMs, long long nowMs);
 
 // Called when an event opens, to start the camera's replay capture.
 // breakOffsetMs: how long ago the beam broke. Returns false if the camera

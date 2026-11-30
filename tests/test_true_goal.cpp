@@ -817,7 +817,8 @@ static void testHybrid()
     // Every uncertain answer waits for the referee, with the reason; no sound.
     const char* uncertain[][2] = {
         {"none", "no_ball"}, {"missed", "no_ball"}, {"low", "low_confidence"},
-        {"stationary", "ball_not_moving"},
+        {"stationary", "ball_not_moving"}, {"outside", "not_in_goal"},
+        {"inside_before", "ball_already_in"}, {"no_zone", "zone_not_calibrated"},
         {"insufficient", "insufficient"}, {"seen", "unverified"},
         {"ignored", "camera_busy"}, {"unavailable", "camera_unavailable"},
     };
@@ -899,9 +900,36 @@ static void testHybrid()
     std::string second = controller::eventId();
     controller::cameraEvidence(second, confident, "pending", t + 1500);
     CHECK(sent.last("AUTO") == "AUTO " + second + " ir" && blasts() == 12);
+    // The ball then rests on a beam during the goal notification: no new event.
+    size_t n = captures.size();
+    controller::beamHeld(t + 600, t + 1600);
+    CHECK(controller::state() == State::Goal && captures.size() == n);
     controller::tick(t + 5000);
     controller::message("DECISION " + id + " NO_GOAL", t + 6000);
     checkLeds(0, 0);
+
+    // A ball held on a beam for 1 s: Awaiting Decision at once, with a replay,
+    // and not even confident evidence makes it automatic.
+    t += 20000;
+    controller::beamHeld(t - 1000, t);
+    std::string held = controller::eventId();
+    CHECK(captures.size() == n + 1 && captures.back().first == held && captures.back().second == 1000);
+    CHECK(controller::state() == State::Awaiting);
+    CHECK(sent.last("EVENT") == "EVENT " + held + " ir");
+    CHECK(sent.last("AWAITING") == "AWAITING " + held + " beam_blocked");
+    checkLeds(1, 1);
+    controller::cameraEvidence(held, confident, "pending", t + 1500);
+    CHECK(controller::state() == State::Awaiting && sent.count("AUTO " + held) == 0);
+    CHECK(sent.last("CAMERA") == "CAMERA " + held + " confident pending");
+    // More IR while it waits stays in the same event.
+    int events = sent.count("EVENT");
+    controller::beamHeld(t + 2000, t + 3000);
+    controller::detected(controller::Source::Ir, t + 2000, t + 3000);
+    CHECK(controller::eventId() == held && sent.count("EVENT") == events && captures.size() == n + 1);
+    controller::message("DECISION " + held + " NO_GOAL", t + 4000);
+    checkLeds(0, 1);
+    CHECK(controller::state() == State::NoGoal && blasts() == 12);
+    controller::tick(t + 8000);
 
     controller::setCaptureHook(nullptr);
     buzzer::cleanup();
@@ -917,85 +945,126 @@ static goalcam::Inference ball(int dtMs, double confidence, int x, int y)
     return run;
 }
 
+// A ball whose box goal_cam.py placed against the goal zone.
+static goalcam::Inference seen(int dtMs, double confidence, int x, int y, goalcam::Place place)
+{
+    goalcam::Inference run = ball(dtMs, confidence, x, y);
+    run.place = place;
+    return run;
+}
+
 static void testEvaluate()
 {
-    // Runs are listed relative to the trigger; the beam broke 1 s earlier.
+    using goalcam::InGoal;
+    using goalcam::OnLine;
+    using goalcam::Outside;
+
+    // Runs are listed relative to the trigger; the beam broke 1 s earlier, so
+    // dtMs -1000 is the moment of the break.
     auto judge = [](std::vector<goalcam::Inference> runs) { return goalcam::evaluate(runs, 1000); };
 
-    // A moving ball in two confident runs near the beam break.
-    goalcam::Evidence e = judge({{-2100, 0}, ball(-1800, 0.91, 200, 240), ball(-1500, 0.82, 290, 250),
-                                 {-1200, 0}, ball(-900, 0.4, 400, 260)});
+    // On the line at the break, then wholly in the goal: an automatic goal.
+    goalcam::Evidence e = judge({{-1600, 0}, seen(-1300, 0.91, 200, 240, OnLine),
+                                 seen(-1000, 0.82, 290, 250, InGoal), {-700, 0}, seen(-400, 0.4, 400, 260, InGoal)});
     CHECK(e.result == "confident" && e.measured);
     CHECK(e.runs == 5 && e.ballRuns == 2 && std::abs(e.best - 0.91) < 1e-9);
-    CHECK(e.firstMs == -800 && e.lastMs == 100 && e.movePx == 90);
+    CHECK(e.firstMs == -300 && e.lastMs == 600 && e.movePx == 90);
 
-    // The same ball standing still (e.g. a spare ball in view) is not a goal.
-    e = judge({ball(-1800, 0.95, 300, 240), ball(-1500, 0.95, 310, 245), ball(-1200, 0.95, 305, 240)});
-    CHECK(e.result == "stationary" && e.movePx < 40);
-    // Without positions the movement cannot be checked either.
-    CHECK(judge({{-1800, 0.95}, {-1500, 0.95}, {-1200, 0}}).result == "stationary");
+    // Real goals on the board: seen moving at 60-75 %, often in one run.
+    CHECK(judge({{-2400, 0}, {-2100, 0}, {-1800, 0}, {-1500, 0}, seen(-800, 0.62, 300, 240, InGoal), {-500, 0}})
+              .result == "confident");
+    CHECK(judge({{-2400, 0}, seen(-1500, 0.66, 100, 240, Outside), {-1200, 0}, seen(-700, 0.71, 330, 240, InGoal)})
+              .result == "confident");
+
+    // The ball wholly enters, then bounces back out: still a goal.
+    CHECK(judge({{-2100, 0}, {-1500, 0}, seen(-800, 0.7, 300, 240, InGoal), seen(-500, 0.66, 200, 240, OnLine),
+                 seen(-200, 0.6, 100, 240, Outside)}).result == "confident");
+
+    // The ball touches the line and is pulled back out: never wholly in the goal.
+    e = judge({{-2100, 0}, seen(-1500, 0.7, 100, 240, Outside), seen(-900, 0.72, 200, 240, OnLine),
+               seen(-600, 0.68, 150, 240, Outside), {-300, 0}});
+    CHECK(e.result == "outside");
+    // ...even if it is seen across the line at 95 %, and moving.
+    CHECK(judge({{-2100, 0}, {-1500, 0}, seen(-900, 0.95, 200, 240, OnLine), seen(-600, 0.95, 260, 240, OnLine)})
+              .result == "outside");
+
+    // The ball leaves the goal across the line: it was in the goal before the break.
+    CHECK(judge({{-2100, 0}, seen(-1600, 0.7, 300, 240, InGoal), seen(-900, 0.65, 200, 240, OnLine),
+                 seen(-600, 0.6, 100, 240, Outside)}).result == "inside_before");
+    // ...even if only weakly seen in there, and back in the goal afterwards.
+    CHECK(judge({{-2100, 0}, seen(-1600, 0.45, 300, 240, InGoal), {-1300, 0}, seen(-700, 0.9, 420, 250, InGoal)})
+              .result == "inside_before");
+    // Wholly in the goal 40 ms before the break is allowed (timing), 60 ms is not.
+    CHECK(judge({{-2100, 0}, {-1800, 0}, seen(-1040, 0.7, 300, 240, InGoal), {-700, 0}}).result == "confident");
+    CHECK(judge({{-2100, 0}, {-1800, 0}, seen(-1060, 0.7, 300, 240, InGoal), {-700, 0}}).result == "inside_before");
+
+    // A ball lying still in the goal for the whole replay (a spare ball): not a goal.
+    CHECK(judge({seen(-4000, 0.9, 500, 400, InGoal), seen(-2400, 0.9, 502, 401, InGoal),
+                 seen(-1800, 0.9, 501, 399, InGoal), seen(-800, 0.9, 500, 400, InGoal),
+                 seen(-500, 0.9, 499, 400, InGoal)}).result == "inside_before");
+    // In the goal only after the break, but where a ball was already seen: not moving.
+    CHECK(judge({seen(-2400, 0.45, 300, 240, OnLine), {-1800, 0}, seen(-700, 0.9, 305, 242, InGoal), {-400, 0}})
+              .result == "stationary");
+
+    // No goal zone calibrated (the old EVIDENCE format): the referee decides.
+    CHECK(judge({{-2100, 0}, ball(-1500, 0.9, 100, 240), ball(-700, 0.9, 300, 240), {-400, 0}}).result == "no_zone");
+    CHECK(judge({{-1800, 0.95}, {-1500, 0.95}, {-1200, 0}}).result == "no_zone");
 
     // One confident run listed twice counts once.
-    e = judge({{-2100, 0}, ball(-1800, 0.91, 100, 100), ball(-1800, 0.91, 100, 100), ball(-1500, 0.3, 300, 100),
-               {-1200, 0}});
-    CHECK(e.result == "confident" && e.ballRuns == 1);
-    // Just under the 55 % bar.
-    CHECK(judge({{-2100, 0}, ball(-1800, 0.549, 100, 100), ball(-1500, 0.549, 200, 100), ball(-1200, 0.549, 300, 100)})
+    e = judge({{-2100, 0}, seen(-800, 0.91, 300, 240, InGoal), seen(-800, 0.91, 300, 240, InGoal),
+               seen(-500, 0.3, 350, 240, InGoal), {-200, 0}});
+    CHECK(e.result == "confident" && e.ballRuns == 1 && e.runs == 4);
+    // Just under the 55 % bar, wholly in the goal.
+    CHECK(judge({{-2100, 0}, seen(-800, 0.549, 300, 240, InGoal), seen(-500, 0.549, 350, 240, InGoal), {-200, 0}})
               .result == "low");
-
-    // Real goals on the board: seen moving at 60-75 %, in one run, not once still.
-    CHECK(judge({{-2400, 0}, {-2100, 0}, {-1800, 0}, ball(-1500, 0.62, 300, 240), {-1200, 0}, {-900, 0}})
-              .result == "confident");
-    CHECK(judge({{-2400, 0}, {-2100, 0}, ball(-1800, 0.66, 200, 240), ball(-1500, 0.71, 330, 240), {-1200, 0}})
-              .result == "confident");
     // A hand: no ball at all.
     CHECK(judge({{-2400, 0}, {-2100, 0}, {-1800, 0}, {-1500, 0}, {-1200, 0}}).result == "none");
-    // A spare ball lying still for the whole replay, even at 90 %: not a goal.
-    e = judge({ball(-4000, 0.9, 500, 400), ball(-3600, 0.9, 502, 401), ball(-1800, 0.9, 501, 399),
-               ball(-1500, 0.9, 500, 400), ball(-1200, 0.9, 499, 400)});
-    CHECK(e.result == "stationary" && e.movePx < 40);
-    // ...and a weak (below-bar) detection of it earlier still marks that spot as taken.
-    CHECK(judge({ball(-4000, 0.45, 500, 400), {-1800, 0}, ball(-1500, 0.9, 505, 402), {-1200, 0}}).result == "stationary");
-    // The spare ball lying still, and the real ball arriving elsewhere: a goal.
-    CHECK(judge({ball(-4000, 0.9, 500, 400), ball(-1800, 0.9, 500, 400), ball(-1500, 0.65, 150, 240),
-                 ball(-1200, 0.9, 500, 400)}).result == "confident");
-    // A ball sitting still below the bar, then confident at the same spot: still not new.
-    CHECK(judge({ball(-3000, 0.5, 320, 240), ball(-1500, 0.6, 330, 245), {-1200, 0}, {-900, 0}}).result == "stationary");
 
     // The diagnostic notes give one line per run in the window and the reason.
     std::vector<std::string> notes;
-    goalcam::evaluate({{-2100, 0}, ball(-1500, 0.52, 300, 240), {-1200, 0}}, 1000, &notes);
-    CHECK(notes.size() == 4 && notes[1].find("below the confidence bar") != std::string::npos);
-    CHECK(notes.back().find("referee: ball seen, but below the confidence bar") != std::string::npos);
-    CHECK(judge({{-1800, 0}, {-1500, 0}, {-1200, 0}, {-900, 0}}).result == "none");
-    // Too few runs to judge, even if both saw a moving ball.
-    CHECK(judge({ball(-1800, 0.95, 100, 100), ball(-1500, 0.95, 300, 100)}).result == "insufficient");
+    goalcam::evaluate({{-2100, 0}, seen(-1300, 0.7, 200, 240, OnLine), seen(-700, 0.66, 300, 240, InGoal)}, 1000, &notes);
+    CHECK(notes.size() == 4);
+    CHECK(notes[1].find("on the line, confident, not wholly in the goal") != std::string::npos);
+    CHECK(notes[2].find("wholly in the goal, confident, entered the goal") != std::string::npos);
+    CHECK(notes.back().find("AUTOMATIC GOAL") != std::string::npos);
+    notes.clear();
+    goalcam::evaluate({{-2100, 0}, seen(-900, 0.7, 200, 240, OnLine), {-600, 0}}, 1000, &notes);
+    CHECK(notes.back().find("referee: the ball was never seen wholly inside the goal zone") != std::string::npos);
+
+    // Too few runs to judge, even if both saw the ball in the goal.
+    CHECK(judge({seen(-1800, 0.95, 100, 100, Outside), seen(-700, 0.95, 300, 100, InGoal)}).result == "insufficient");
     CHECK(judge({}).result == "insufficient");
 
     // Window edges: 1.5 s before to 1 s after the beam break (here -2500 to 0 ms from the trigger).
-    e = judge({ball(-2501, 0.99, 100, 100), {-2500, 0}, {-1200, 0}, {0, 0}, ball(1, 0.99, 400, 100)});
+    e = judge({seen(-2501, 0.99, 100, 100, Outside), {-2500, 0}, {-1200, 0}, {0, 0}, seen(1, 0.99, 400, 100, InGoal)});
     CHECK(e.result == "none" && e.runs == 3);
 
     // Detections long before or after the beam break do not count.
-    e = judge({ball(-4200, 0.99, 100, 100), ball(-3900, 0.99, 300, 100), {-1500, 0}, {-1200, 0},
-               {-900, 0}, ball(1500, 0.99, 500, 100)});
+    e = judge({seen(-4200, 0.99, 100, 100, Outside), seen(-3900, 0.99, 300, 100, InGoal), {-1500, 0}, {-1200, 0},
+               {-900, 0}, seen(1500, 0.99, 500, 100, InGoal)});
     CHECK(e.result == "none" && e.runs == 3 && e.ballRuns == 0);
 
     // A manual review has no beam break (offset 0): the window is around the trigger.
-    e = goalcam::evaluate({ball(-1400, 0.9, 100, 100), ball(-1000, 0.9, 200, 100), {-600, 0},
-                           ball(900, 0.9, 300, 100)}, 0);
+    e = goalcam::evaluate({seen(-1400, 0.9, 100, 100, Outside), seen(-1000, 0.9, 200, 100, Outside), {-600, 0},
+                           seen(900, 0.9, 300, 100, InGoal)}, 0);
     CHECK(e.result == "confident" && e.runs == 4 && e.ballRuns == 3);
 
     std::vector<goalcam::Inference> runs;
-    CHECK(goalcam::parseEvidence("EVIDENCE -1200:0.000 -900:0.880:320:241 0:1.000:5:6", runs));
+    CHECK(goalcam::parseEvidence("EVIDENCE -1200:0.000 -900:0.880:320:241 0:1.000:5:6:2", runs));
     CHECK(runs.size() == 3 && runs[1].dtMs == -900 && std::abs(runs[1].confidence - 0.88) < 1e-9);
     CHECK(!runs[0].hasPosition && runs[1].hasPosition && runs[1].x == 320 && runs[1].y == 241);
+    CHECK(runs[0].place == goalcam::Unknown && runs[1].place == goalcam::Unknown && runs[2].place == InGoal);
+    CHECK(goalcam::parseEvidence("EVIDENCE 5:0.5:3:4:0 6:0.5:3:4:1", runs) && runs[0].place == Outside &&
+          runs[1].place == OnLine);
     CHECK(goalcam::parseEvidence("EVIDENCE", runs) && runs.empty());
     CHECK(!goalcam::parseEvidence("EVIDENCE -10:0.5 x", runs));
     CHECK(!goalcam::parseEvidence("EVIDENCE 5:1.5", runs));
     CHECK(!goalcam::parseEvidence("EVIDENCE 5:0.5ms", runs));
     CHECK(!goalcam::parseEvidence("EVIDENCE 5:0.5:3", runs));
-    CHECK(!goalcam::parseEvidence("EVIDENCE 5:0.5:3:4:5", runs));
+    CHECK(!goalcam::parseEvidence("EVIDENCE 5:0.5:3:4:3", runs));
+    CHECK(!goalcam::parseEvidence("EVIDENCE 5:0.5:3:4:-1", runs));
+    CHECK(!goalcam::parseEvidence("EVIDENCE 5:0.5:3:4:2:6", runs));
+    CHECK(!goalcam::parseEvidence("EVIDENCE 5:0.5:3:4:", runs));
     CHECK(!goalcam::parseEvidence("EVIDENCE 5:0.5:", runs));
     CHECK(!goalcam::parseEvidence("cam 15 fps", runs));
 }
@@ -1151,59 +1220,65 @@ static void testBeamCheck()
     CHECK(check.update(beam2, 100) == -1);
     CHECK(check.update(clear, 600) == -1);
     CHECK(check.update(clear, 1099) == -1);
-    CHECK(check.update(clear, 1100) == 1);
+    CHECK(check.update(clear, 1100) == 1 && !check.held());
     CHECK(check.brokenAt() == 100);
     CHECK(check.update(clear, 1200) == -1);
 
-    // Still blocked after 1 s: no goal until it clears and breaks again.
+    // Held on the beam for 1 s: reported once as held (for the referee), then
+    // nothing more until it clears and breaks again.
     CHECK(check.update(beam2, 2000) == -1);
-    CHECK(check.update(beam2, 3000) == -1);
-    CHECK(check.update(clear, 3010) == -1);
-    CHECK(check.update(clear, 3100) == -1);
-    CHECK(check.update(beam2, 3200) == -1);
-    CHECK(check.update(clear, 4200) == 1);
+    CHECK(check.update(beam2, 2999) == -1);
+    CHECK(check.update(beam2, 3000) == 1 && check.held() && check.brokenAt() == 2000);
+    for (int t = 3010; t < 4000; t += 10)
+        CHECK(check.update(beam2, t) == -1 && !check.held());
+    CHECK(check.update(clear, 4000) == -1);           // cleared: re-armed
+    CHECK(check.update(clear, 4100) == -1);
+    CHECK(check.update(beam2, 4200) == -1);
+    CHECK(check.update(clear, 5200) == 1 && !check.held());
 
     // The ball goes in (beam back on), then bounces back and rests on the beam:
-    // still a goal, reported at the 1 s check, and the resting ball is not a new event.
-    CHECK(check.update(clear, 4300) == -1);
-    CHECK(check.update(beam2, 4400) == -1);           // broken
-    CHECK(check.update(clear, 4600) == -1);           // ball past the beam
-    CHECK(check.update(clear, 4660) == -1);           // back on for 60 ms
-    CHECK(check.update(beam2, 4700) == -1);           // bounces back onto it
-    CHECK(check.update(beam2, 5399) == -1);
-    CHECK(check.update(beam2, 5400) == 1);
-    CHECK(check.brokenAt() == 4400);
-    for (int t = 5410; t < 7000; t += 10)
+    // a goal, not a held beam, and the resting ball is not a new event.
+    CHECK(check.update(clear, 5300) == -1);
+    CHECK(check.update(beam2, 5400) == -1);           // broken
+    CHECK(check.update(clear, 5600) == -1);           // ball past the beam
+    CHECK(check.update(clear, 5660) == -1);           // back on for 60 ms
+    CHECK(check.update(beam2, 5700) == -1);           // bounces back onto it
+    CHECK(check.update(beam2, 6399) == -1);
+    CHECK(check.update(beam2, 6400) == 1 && !check.held());
+    CHECK(check.brokenAt() == 5400);
+    for (int t = 6410; t < 8000; t += 10)
         CHECK(check.update(beam2, t) == -1);
-    CHECK(check.update(clear, 7000) == -1);           // ball picked up: re-armed
-    CHECK(check.update(beam2, 7100) == -1);
-    CHECK(check.update(clear, 8100) == 1);
+    CHECK(check.update(clear, 8000) == -1);           // ball picked up: re-armed
+    CHECK(check.update(beam2, 8100) == -1);
+    CHECK(check.update(clear, 9100) == 1);
 
-    // A flicker shorter than 50 ms is not the ball getting past.
-    CHECK(check.update(clear, 8200) == -1);
-    CHECK(check.update(beam2, 8300) == -1);
-    CHECK(check.update(clear, 8500) == -1);
-    CHECK(check.update(clear, 8530) == -1);           // on for only 30 ms
-    CHECK(check.update(beam2, 8540) == -1);
-    CHECK(check.update(beam2, 9300) == -1);           // still broken at the 1 s check
-    CHECK(check.update(clear, 9400) == -1);           // waits for it to clear: no goal
+    // A flicker shorter than 50 ms is not the ball getting past: still held.
+    CHECK(check.update(clear, 9200) == -1);
+    CHECK(check.update(beam2, 9300) == -1);
     CHECK(check.update(clear, 9500) == -1);
+    CHECK(check.update(clear, 9530) == -1);           // on for only 30 ms
+    CHECK(check.update(beam2, 9540) == -1);
+    CHECK(check.update(beam2, 10300) == 1 && check.held());
+    CHECK(check.update(clear, 10400) == -1);
+    CHECK(check.update(clear, 10500) == -1);
 
-    // A beam blocked for over 5 s is ignored until it clears; the others still work.
+    // A beam blocked for over 5 s: one held event at 1 s, then ignored until it
+    // clears (degraded), and the other beams still work.
     int stuck[3] = {0, 1, 1};
     int stuckAnd3[3] = {0, 1, 0};
-    CHECK(check.update(stuck, 10000) == -1);
     CHECK(check.update(stuck, 11000) == -1);
-    CHECK(check.update(stuck, 15001) == -1);
+    CHECK(check.update(stuck, 12000) == 0 && check.held());
+    CHECK(check.update(stuck, 15000) == -1 && !check.stuck(0));
+    CHECK(check.update(stuck, 16001) == -1);
     CHECK(check.stuck(0));
-    CHECK(check.update(stuckAnd3, 15100) == -1);
-    CHECK(check.update(stuck, 16100) == 2);
-    CHECK(check.update(clear, 16200) == -1);
+    CHECK(check.update(stuckAnd3, 16100) == -1);
+    CHECK(check.update(stuck, 17100) == 2 && !check.held());
+    CHECK(check.update(clear, 17200) == -1);
     CHECK(!check.stuck(0));
 
     // Unavailable beams never trigger.
     int missing[3] = {-1, -1, 1};
-    for (int t = 17000; t < 20000; t += 100)
+    for (int t = 18000; t < 21000; t += 100)
         CHECK(check.update(missing, t) == -1);
 }
 
@@ -1212,7 +1287,11 @@ static void testIrThread()
     std::mutex m;
     std::vector<std::string> statuses;
     std::atomic<int> goals{0};
-    auto onGoal = [&](long long broken, long long now) { CHECK(now - broken >= 1000); ++goals; };
+    std::atomic<int> helds{0};
+    auto onGoal = [&](long long broken, long long now, bool held) {
+        CHECK(now - broken >= 1000);
+        ++(held ? helds : goals);
+    };
     auto onStatus = [&](const std::string& s) { std::lock_guard<std::mutex> l(m); statuses.push_back(s); };
     auto last = [&] { std::lock_guard<std::mutex> l(m); return statuses.empty() ? "" : statuses.back(); };
 
@@ -1237,8 +1316,19 @@ static void testIrThread()
     CHECK(goals == 1);
     sleepMs(1200);
     CHECK(goals == 1);
+
+    // A ball held on a beam: one held event after 1 s, nothing more until it clears.
+    gpio_mock::setInput("GPIO23", 0);
+    sleepMs(1100);
+    CHECK(helds == 1 && goals == 1);
+    sleepMs(800);
+    CHECK(helds == 1);
+    gpio_mock::setInput("GPIO23", 1);
+    sleepMs(1100);
+    CHECK(helds == 1 && goals == 1 && last() == "ok");
     sensors::stop();
     goals = 0;
+    helds = 0;
 
     // GPIO18 unavailable: the other two still detect, and the status says degraded.
     gpio_mock::reset();
@@ -1767,7 +1857,7 @@ static void testGoalCamAdapter()
     // (1 s before the trigger here), and the YES that follows does not change it.
     goalcam::capture("E6", 1000);
     appendLine(log, "GOAL trigger from udp message, recording 1.5 more seconds");
-    appendLine(log, "EVIDENCE -900:0.910:200:240 -600:0.880:330:250 -300:0.000 0:0.000");
+    appendLine(log, "EVIDENCE -900:0.910:200:240:1 -600:0.880:330:250:2 -300:0.000 0:0.000");
     appendLine(log, "GOAL - camera saw the ball: YES (82 frames, 17 ball detections)");
     sleepMs(500);
     {

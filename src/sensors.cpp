@@ -17,6 +17,8 @@ static const int kPollMs = 10;
 
 int BeamCheck::update(const int* levels, long long nowMs)
 {
+    heldBeam = false;
+
     for (int i = 0; i < kBeams; ++i)
     {
         if (ignored[i] && levels[i] == 1)
@@ -79,15 +81,18 @@ int BeamCheck::update(const int* levels, long long nowMs)
             return beam;
         }
 
+        // Still blocked (a ball held on the line, a player): the referee decides,
+        // and the beam must clear before it can open another event.
         if (levels[beam] == 0)
         {
             step = Step::Blocked;
-            std::cout << "IR " << pins::kIrBeams[beam] << " stayed blocked for 1 s: no goal\n";
+            heldBeam = true;
+            std::cout << "IR " << pins::kIrBeams[beam] << " stayed blocked for 1 s: "
+                      << "Awaiting Decision until the referee decides\n";
+            return beam;
         }
-        else
-        {
-            step = Step::Armed;
-        }
+
+        step = Step::Armed;
         return -1;
     }
 
@@ -118,7 +123,7 @@ static long long nowMs()
 }
 
 bool start(const std::vector<std::string>& skip,
-           std::function<void(long long, long long)> onGoal,
+           std::function<void(long long, long long, bool)> onEvent,
            std::function<void(const std::string&)> onStatus)
 {
     if (running)
@@ -156,7 +161,7 @@ bool start(const std::vector<std::string>& skip,
     std::cout << "IR: " << open << " of " << used << " beams in use\n";
     running = true;
 
-    worker = std::thread([fds, used, onGoal, onStatus]() mutable {
+    worker = std::thread([fds, used, onEvent, onStatus]() mutable {
         BeamCheck check;
         std::string lastStatus;
 
@@ -181,7 +186,7 @@ bool start(const std::vector<std::string>& skip,
             int beam = check.update(levels, now);
 
             if (beam >= 0)
-                onGoal(check.brokenAt(), now);
+                onEvent(check.brokenAt(), now, check.held());
 
             for (int i = 0; i < kBeams; ++i)
                 working += fds[i] >= 0 && !check.stuck(i);

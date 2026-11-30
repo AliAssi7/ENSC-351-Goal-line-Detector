@@ -57,13 +57,17 @@ const AWAIT_REASONS = {
     unverified: "IR interruption detected. The camera reported a ball without a confidence score.",
     camera_busy: "IR interruption detected, but the camera was still saving the previous replay.",
     camera_unavailable: "IR interruption detected, but the camera is unavailable.",
-    timeout: "IR interruption detected, but the camera did not answer in time."
+    timeout: "IR interruption detected, but the camera did not answer in time.",
+    not_in_goal: "IR interruption detected, but the camera never saw the whole ball inside the goal. It may have touched the line and come back out.",
+    ball_already_in: "IR interruption detected, but a ball was already inside the goal before the beam broke. It may have been leaving the goal.",
+    zone_not_calibrated: "IR interruption detected, but the goal zone is not calibrated, so the camera cannot check that the ball crossed the line.",
+    beam_blocked: "An IR beam stayed blocked for over 1 second (a ball held on the line, or a player). Check the replay."
 };
 
 // The camera supports the decision; it cannot show the whole ball crossed.
 const CAMERA_EVIDENCE = {
     pending: ["checking the footage", null],
-    confident: ["soccer ball confidently detected", "ok"],
+    confident: ["whole ball seen inside the goal", "ok"],
     stationary: ["ball detected but not moving", "bad"],
     low: ["ball detected at low confidence", "bad"],
     none: ["no soccer ball detected", "bad"],
@@ -71,7 +75,10 @@ const CAMERA_EVIDENCE = {
     seen: ["ball reported, no confidence score", null],
     missed: ["no ball reported", "bad"],
     ignored: ["trigger ignored (camera busy)", "bad"],
-    unavailable: ["no result", "bad"]
+    unavailable: ["no result", "bad"],
+    outside: ["ball not seen wholly inside the goal", "bad"],
+    inside_before: ["ball already inside the goal", "bad"],
+    no_zone: ["goal zone not calibrated", "bad"]
 };
 const IR_LABELS = { ok: "Online", degraded: "Degraded", error: "Error", disabled: "Disabled", offline: "Offline" };
 const OK_CAMERA = ["yolo", "live", "sim", "file"];

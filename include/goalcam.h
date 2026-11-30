@@ -20,22 +20,33 @@ struct Config {
     int clipTimeoutMs = 20000;
 };
 
+// Where goal_cam.py saw the ball's bounding box, against the goal zone
+// calibrated on its /calibrate page.
+enum Place { Unknown = -1, Outside = 0, OnLine = 1, InGoal = 2 };
+
 // One YOLO inference run listed by goal_cam.py's EVIDENCE line: its time
 // relative to the trigger, its best ball confidence (0 = no ball) and, for a
-// ball, the ball's centre in pixels.
+// ball, the ball's centre in pixels and its place (Unknown without a zone).
 struct Inference {
     int dtMs;
     double confidence;
     bool hasPosition = false;
     int x = 0;
     int y = 0;
+    int place = Unknown;
 };
 
 // What the camera saw around one event. result is one of:
 //   pending
-//   confident     enough runs, and a ball at kAutoConfidence that moved: at a spot
-//                 where no earlier run saw one, or 40 px across confident runs
-//   stationary    a confident ball that does not move (e.g. a spare ball lying in view)
+//   confident     enough runs, and a ball at kAutoConfidence whose whole box was
+//                 inside the goal zone after the beam broke, at a spot where no
+//                 earlier run saw a ball (it moved there)
+//   outside       a confident ball, but never wholly inside the goal zone after
+//                 the break (e.g. it touched the line and came back out)
+//   inside_before a ball was already inside the goal zone before the beam broke
+//                 (e.g. leaving the goal, or a spare ball)
+//   stationary    a confident ball in the goal, but at a spot where a ball already was
+//   no_zone       a confident ball, but no goal zone is calibrated
 //   low           ball seen, but not confidently enough
 //   none          enough runs, no ball
 //   insufficient  too few runs, or too little video for a replay
@@ -60,8 +71,9 @@ struct Evidence {
 Evidence evaluate(const std::vector<Inference>& runs, int breakOffsetMs,
                   std::vector<std::string>* notes = nullptr);
 
-// Parses "EVIDENCE <item> ..." where an item is dtMs:confidence or
-// dtMs:confidence:x:y. Returns false if malformed.
+// Parses "EVIDENCE <item> ..." where an item is dtMs:confidence,
+// dtMs:confidence:x:y or dtMs:confidence:x:y:place (0, 1 or 2, see Place).
+// Returns false if malformed.
 bool parseEvidence(const std::string& line, std::vector<Inference>& runs);
 
 // replay: pending or unavailable; a delivered clip is reported through clip.

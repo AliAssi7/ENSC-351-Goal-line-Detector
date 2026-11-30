@@ -42,6 +42,11 @@ static const int kMinRuns = 3;              // runs needed in the window to judg
 static const int kMinBallMovePx = 40;       // a ball that crossed the line moves; a parked one does not
 static const int kWindowBeforeMs = 1500;    // window around the beam break
 static const int kWindowAfterMs = 1000;
+// The whole ball can only be past the line after it broke the beam. Frame times
+// are taken just after the camera delivers a frame and the beam is polled every
+// 10 ms, so this only allows for small timing differences. A ball seen wholly
+// inside the goal earlier than this was already in the goal (e.g. leaving it).
+static const int kEntryToleranceMs = 50;
 
 static Config config;
 static Callbacks callbacks;
@@ -218,14 +223,37 @@ static bool newPosition(const std::vector<Inference>& runs, const Inference& bal
     return earlierRuns && ball.hasPosition;
 }
 
+static const char* placeName(int place)
+{
+    switch (place)
+    {
+    case InGoal:  return "wholly in the goal";
+    case OnLine:  return "on the line";
+    case Outside: return "outside the goal";
+    default:      return "no goal zone";
+    }
+}
+
+// The decision, in order:
+//   too few runs                                    -> insufficient
+//   no ball at kAutoConfidence                      -> low or none
+//   no goal zone calibrated                         -> no_zone
+//   a ball wholly in the goal before the break      -> inside_before
+//   a confident ball wholly in the goal after the break, at a new position -> confident
+//   ...only at a spot where a ball already was      -> stationary
+//   otherwise (on the line, or outside)             -> outside
+// Only "confident" is an automatic goal; everything else waits for the referee.
 Evidence evaluate(const std::vector<Inference>& runs, int breakOffsetMs, std::vector<std::string>* notes)
 {
     Evidence e;
     std::set<int> counted;
     bool anyBall = false;
-    bool moved = false;
+    bool zoneKnown = false;
+    bool inBefore = false;
+    bool entered = false;           // confident, wholly in the goal after the break, new position
+    bool inAfter = false;           // confident, wholly in the goal after the break
     std::vector<const Inference*> confident;
-    char note[160];
+    char note[200];
 
     e.measured = true;
 
@@ -240,58 +268,91 @@ Evidence evaluate(const std::vector<Inference>& runs, int breakOffsetMs, std::ve
         ++e.runs;
         e.best = std::max(e.best, run.confidence);
 
-        if (run.confidence > 0)
+        bool ball = run.confidence > 0;
+        bool before = t < -kEntryToleranceMs;
+        bool inGoal = ball && run.hasPosition && run.place == InGoal;
+
+        if (ball)
         {
             e.firstMs = anyBall ? std::min(e.firstMs, t) : t;
             e.lastMs = anyBall ? std::max(e.lastMs, t) : t;
             anyBall = true;
         }
 
-        const char* verdict = run.confidence <= 0 ? "no ball" : "below the confidence bar";
+        // Any ball inside the goal before the break, even a weak one, means a
+        // ball was already there.
+        if (inGoal && before)
+            inBefore = true;
+
+        const char* verdict = !ball ? "no ball" : "below the confidence bar";
 
         if (run.confidence >= kAutoConfidence)
         {
             ++e.ballRuns;
             if (run.hasPosition)
                 confident.push_back(&run);
-            bool isNew = newPosition(runs, run);
-            moved = moved || isNew;
-            verdict = isNew ? "confident, new position" : "confident, but a ball was already there";
+            if (run.hasPosition && run.place != Unknown)
+                zoneKnown = true;
+
+            if (!inGoal)
+                verdict = "confident, not wholly in the goal";
+            else if (before)
+                verdict = "confident, but in the goal before the beam broke";
+            else if (newPosition(runs, run))
+            {
+                verdict = "confident, entered the goal";
+                entered = true;
+            }
+            else
+                verdict = "confident, but a ball was already at that spot";
+
+            inAfter = inAfter || (inGoal && !before);
         }
 
         if (notes)
         {
             if (run.hasPosition)
-                std::snprintf(note, sizeof(note), "  %+6d ms: %.3f at (%d, %d), %s", t, run.confidence, run.x, run.y, verdict);
+                std::snprintf(note, sizeof(note), "  %+6d ms: %.3f at (%d, %d) %s, %s", t, run.confidence,
+                              run.x, run.y, placeName(run.place), verdict);
             else
                 std::snprintf(note, sizeof(note), "  %+6d ms: %.3f, %s", t, run.confidence, verdict);
             notes->push_back(note);
         }
     }
 
-    // Largest distance between two confident detections; no position, no movement.
+    // Largest distance between two confident detections (shown on the dashboard).
     for (const Inference* a : confident)
         for (const Inference* b : confident)
             e.movePx = std::max(e.movePx, int(std::hypot(a->x - b->x, a->y - b->y)));
-    moved = moved || e.movePx >= kMinBallMovePx;
 
     if (e.runs < kMinRuns)
         e.result = "insufficient";
-    else if (e.ballRuns >= kMinBallRuns)
-        e.result = moved ? "confident" : "stationary";
-    else
+    else if (e.ballRuns < kMinBallRuns)
         e.result = anyBall ? "low" : "none";
+    else if (!zoneKnown)
+        e.result = "no_zone";
+    else if (inBefore)
+        e.result = "inside_before";
+    else if (entered)
+        e.result = "confident";
+    else if (inAfter)
+        e.result = "stationary";
+    else
+        e.result = "outside";
 
     if (notes)
     {
         const char* why =
-            e.result == "confident"    ? "AUTOMATIC GOAL: a ball moving at or above the confidence bar" :
-            e.result == "stationary"   ? "referee: the confident ball was already lying at that spot (not moving)" :
-            e.result == "insufficient" ? "referee: too few model runs in the window" :
-            e.result == "low"          ? "referee: ball seen, but below the confidence bar" :
-                                         "referee: no ball detected";
-        std::snprintf(note, sizeof(note), "  -> %s (best %.3f, bar %.2f, %d of %d runs confident, %d needed, moved %d px)",
-                      why, e.best, kAutoConfidence, e.ballRuns, e.runs, kMinBallRuns, e.movePx);
+            e.result == "confident"     ? "AUTOMATIC GOAL: a confident ball wholly inside the goal zone after the beam broke" :
+            e.result == "outside"       ? "referee: the ball was never seen wholly inside the goal zone (touched the line?)" :
+            e.result == "inside_before" ? "referee: a ball was already inside the goal zone before the beam broke (leaving the goal?)" :
+            e.result == "stationary"    ? "referee: the ball in the goal was at a spot where a ball already was (not moving)" :
+            e.result == "no_zone"       ? "referee: no goal zone calibrated (open goal_cam's /calibrate page)" :
+            e.result == "insufficient"  ? "referee: too few model runs in the window" :
+            e.result == "low"           ? "referee: ball seen, but below the confidence bar" :
+                                          "referee: no ball detected";
+        std::snprintf(note, sizeof(note), "  -> %s (best %.3f, bar %.2f, %d of %d runs confident, moved %d px)",
+                      why, e.best, kAutoConfidence, e.ballRuns, e.runs, e.movePx);
         notes->push_back(note);
     }
 
@@ -311,14 +372,17 @@ bool parseEvidence(const std::string& line, std::vector<Inference>& runs)
     {
         Inference run;
         int used = 0;
-        int fields = std::sscanf(word.c_str(), "%d:%lf%n:%d:%d%n", &run.dtMs, &run.confidence,
-                                 &used, &run.x, &run.y, &used);
+        int place = Unknown;
+        int fields = std::sscanf(word.c_str(), "%d:%lf%n:%d:%d%n:%d%n", &run.dtMs, &run.confidence,
+                                 &used, &run.x, &run.y, &used, &place, &used);
 
-        if ((fields != 2 && fields != 4) || used != int(word.size()) ||
-            !(run.confidence >= 0 && run.confidence <= 1))
+        if ((fields != 2 && fields != 4 && fields != 5) || used != int(word.size()) ||
+            !(run.confidence >= 0 && run.confidence <= 1) ||
+            (fields == 5 && (place < Outside || place > InGoal)))
             return false;
 
-        run.hasPosition = fields == 4;
+        run.hasPosition = fields >= 4;
+        run.place = place;
         runs.push_back(run);
     }
 

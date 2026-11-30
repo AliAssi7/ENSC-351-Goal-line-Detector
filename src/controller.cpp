@@ -208,6 +208,12 @@ static void useEvidence(long long nowMs)
         await("low_confidence", nowMs);
     else if (r == "stationary")
         await("ball_not_moving", nowMs);
+    else if (r == "outside")
+        await("not_in_goal", nowMs);
+    else if (r == "inside_before")
+        await("ball_already_in", nowMs);
+    else if (r == "no_zone")
+        await("zone_not_calibrated", nowMs);
     else if (r == "insufficient")
         await("insufficient", nowMs);
     else if (r == "seen")
@@ -218,7 +224,9 @@ static void useEvidence(long long nowMs)
         await("camera_unavailable", nowMs);
 }
 
-static void startEvent(Source source, long long triggerMs, long long nowMs)
+// holdReason: wait for the referee for this reason whatever the camera says.
+static void startEvent(Source source, long long triggerMs, long long nowMs,
+                       const char* holdReason = nullptr)
 {
     currentId = session + "-" + std::to_string(++eventCount);
     sources = {source};
@@ -251,6 +259,8 @@ static void startEvent(Source source, long long triggerMs, long long nowMs)
 
     if (manualEvent)
         await("manual", nowMs);
+    else if (holdReason)
+        await(holdReason, nowMs);
     else if (!cameraOk)
         await("camera_unavailable", nowMs);
     else
@@ -315,6 +325,21 @@ void detected(Source source, long long triggerMs, long long nowMs)
              std::find(sources.begin(), sources.end(), source) == sources.end())
     {
         sources.push_back(source);
+        sendEvent();
+    }
+}
+
+void beamHeld(long long brokenMs, long long nowMs)
+{
+    std::lock_guard<std::mutex> lock(mutex);
+
+    // The camera evidence that follows only updates the dashboard.
+    if (current == State::Monitoring)
+        startEvent(Source::Ir, brokenMs, nowMs, "beam_blocked");
+    else if (reviewing() && nowMs - eventStartMs <= kCorroborationMs &&
+             std::find(sources.begin(), sources.end(), Source::Ir) == sources.end())
+    {
+        sources.push_back(Source::Ir);
         sendEvent();
     }
 }

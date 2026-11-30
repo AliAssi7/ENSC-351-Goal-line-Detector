@@ -46,7 +46,7 @@ real_save_clip = gc.save_clip
 gc.save_clip = lambda clip: None          # no video writing in tests
 
 # The grammar of true_goal's parser (src/goalcam.cpp, parseEvidence).
-EVIDENCE = re.compile(r"^EVIDENCE( -?\d+:[01]\.\d{3}(:\d+:\d+)?)*$")
+EVIDENCE = re.compile(r"^EVIDENCE( -?\d+:[01]\.\d{3}(:\d+:\d+(:[012])?)?)*$")
 
 
 class FakeCamera:
@@ -78,27 +78,34 @@ class EvidenceLine(unittest.TestCase):
         return gc.evidence_line(runs, self.T0)
 
     def test_format_matches_true_goal_parser(self):
-        line = self.line([(999.0, 0.0, None, None), (998.5, 0.9123, 320, 241), (1001.2, 0.0, None, None)])
+        line = self.line([(999.0, 0.0, None, None, None), (998.5, 0.9123, 320, 241, None),
+                          (1001.2, 0.0, None, None, None)])
         self.assertEqual(line, "EVIDENCE -1500:0.912:320:241 -1000:0.000 1200:0.000")
         self.assertRegex(line, EVIDENCE)
         self.assertEqual(self.line([]), "EVIDENCE")
 
+    def test_place_in_the_goal_zone_is_added_when_calibrated(self):
+        line = self.line([(999.5, 0.7, 100, 240, gc.ON_LINE), (999.8, 0.66, 300, 240, gc.IN_GOAL),
+                          (1000.1, 0.6, 50, 240, gc.OUTSIDE), (1000.4, 0.0, None, None, None)])
+        self.assertEqual(line, "EVIDENCE -500:0.700:100:240:1 -200:0.660:300:240:2 100:0.600:50:240:0 400:0.000")
+        self.assertRegex(line, EVIDENCE)
+
     def test_window_edges(self):
-        runs = [(self.T0 - gc.PRE - 0.001, 0.9, 1, 1), (self.T0 - gc.PRE, 0.9, 2, 2),
-                (self.T0 + gc.POST, 0.9, 3, 3), (self.T0 + gc.POST + 0.001, 0.9, 4, 4)]
+        runs = [(self.T0 - gc.PRE - 0.001, 0.9, 1, 1, None), (self.T0 - gc.PRE, 0.9, 2, 2, None),
+                (self.T0 + gc.POST, 0.9, 3, 3, None), (self.T0 + gc.POST + 0.001, 0.9, 4, 4, None)]
         self.assertEqual(self.line(runs), "EVIDENCE -4000:0.900:2:2 1500:0.900:3:3")
 
     def test_stale_runs_from_earlier_are_left_out(self):
-        runs = [(self.T0 - 30, 0.99, 5, 5), (self.T0 - 10, 0.99, 6, 6), (self.T0 - 1, 0.0, None, None)]
+        runs = [(self.T0 - 30, 0.99, 5, 5, 2), (self.T0 - 10, 0.99, 6, 6, 2), (self.T0 - 1, 0.0, None, None, None)]
         self.assertEqual(self.line(runs), "EVIDENCE -1000:0.000")
 
     def test_same_frame_counted_once(self):
-        runs = [(999.0, 0.9, 10, 10), (999.0, 0.9, 10, 10)]
+        runs = [(999.0, 0.9, 10, 10, None), (999.0, 0.9, 10, 10, None)]
         self.assertEqual(self.line(runs), "EVIDENCE -1000:0.900:10:10")
 
     def test_score_never_rounds_up_past_a_threshold(self):
-        self.assertEqual(self.line([(999.0, 0.7499, 1, 1)]), "EVIDENCE -1000:0.749:1:1")
-        self.assertEqual(self.line([(999.0, 1.0, 1, 1)]), "EVIDENCE -1000:1.000:1:1")
+        self.assertEqual(self.line([(999.0, 0.7499, 1, 1, None)]), "EVIDENCE -1000:0.749:1:1")
+        self.assertEqual(self.line([(999.0, 1.0, 1, 1, None)]), "EVIDENCE -1000:1.000:1:1")
 
 
 class DetectorRuns(unittest.TestCase):
@@ -130,10 +137,19 @@ class DetectorRuns(unittest.TestCase):
             with det.lock:
                 log = list(det.runs_log)
                 hist = list(det.hist)
-            self.assertEqual(log, [(100.0, 0.87, 320, 220), (100.3, 0.0, None, None)])
+            self.assertEqual(log, [(100.0, 0.87, 320, 220, None), (100.3, 0.0, None, None, None)])
             self.assertEqual(hist, [(100.0, 320, 220, 0.87)])   # the replay drawing is unchanged
+
+            # With a goal zone, each run also records where the ball box was.
+            gc.zone = [(300, 100), (600, 100), (600, 400), (300, 400)]
+            fake_db.next_result = [((350, 200, 40, 40), 0.7)]
+            cam.show(100.9)
+            self.assertTrue(wait_for(lambda: det.runs == 3))
+            with det.lock:
+                self.assertEqual(det.runs_log[-1], (100.9, 0.7, 370, 220, gc.IN_GOAL))
         finally:
             det.alive = False
+            gc.zone = None
             fake_db.next_result = []
             time.sleep(1.1)
 
@@ -145,10 +161,10 @@ class ReplayEvidence(unittest.TestCase):
         if frames:
             cam.buf = [(t0 - 1.0, "f"), (t0, "f"), (t0 + 1.0, "f")]
         det = types.SimpleNamespace(lock=threading.Lock(), hist=[], runs_log=[
-            (t0 - 20.0, 0.99, 50, 50),          # long before: belongs to nobody
-            (t0 - 1.5, 0.91, 200, 240),
-            (t0 - 1.2, 0.88, 290, 250),
-            (t0 - 0.9, 0.0, None, None),
+            (t0 - 20.0, 0.99, 50, 50, None),          # long before: belongs to nobody
+            (t0 - 1.5, 0.91, 200, 240, None),
+            (t0 - 1.2, 0.88, 290, 250, None),
+            (t0 - 0.9, 0.0, None, None, None),
         ])
         rep = gc.Replay(cam, det)
         out = io.StringIO()
@@ -176,6 +192,63 @@ class ReplayEvidence(unittest.TestCase):
             self.assertTrue(rep.trigger("web button"))
             self.assertFalse(rep.trigger("udp message"))   # busy: true_goal sees "ignored"
         self.assertEqual(rep.pending_why, "web button")
+
+
+class GoalZone(unittest.TestCase):
+    # a goal seen from in front: goal line along y = 300, the goal behind it (smaller y)
+    ZONE = [(200, 300), (440, 300), (420, 120), (220, 120)]
+
+    def place(self, x, y, w=40, h=40):
+        return gc.ball_place((x, y, w, h), self.ZONE)
+
+    def test_whole_box_inside_is_in_goal(self):
+        self.assertEqual(self.place(300, 200), gc.IN_GOAL)
+
+    def test_box_across_the_line_is_on_line(self):
+        self.assertEqual(self.place(300, 280), gc.ON_LINE)      # bottom 20 px past the line
+        self.assertEqual(self.place(300, 259), gc.IN_GOAL)      # bottom edge 1 px inside
+        self.assertEqual(self.place(300, 260), gc.ON_LINE)      # bottom edge on the line
+
+    def test_box_in_front_of_the_line_is_outside(self):
+        self.assertEqual(self.place(300, 320), gc.OUTSIDE)
+        self.assertEqual(self.place(50, 50), gc.OUTSIDE)
+
+    def test_tilted_side_edges(self):
+        self.assertEqual(self.place(205, 150), gc.ON_LINE)      # left edge leans in towards the back
+        self.assertEqual(self.place(230, 150), gc.IN_GOAL)
+
+    def test_no_zone_gives_no_place(self):
+        self.assertIsNone(gc.ball_place((300, 200, 40, 40), None))
+
+    def test_zone_file_save_load_and_clear(self):
+        old = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(gc.zone_request("points=200,300;440,300;420,120;220,120"),
+                                     "goal zone saved (4 corners)")
+                self.assertEqual(gc.zone, self.ZONE)
+                gc.zone = None
+                self.assertEqual(gc.load_zone(), self.ZONE)       # read back after a restart
+
+                # bad requests leave the saved zone alone
+                for bad in ["points=1,2;3,4", "points=a,b;1,2;3,4", "points=1,2;3,4;5,-6", "", "points=",
+                            "points=" + ";".join(["1,1"] * 9), "points=1,2,3;4,5;6,7"]:
+                    self.assertTrue(gc.zone_request(bad).startswith("not saved"), bad)
+                self.assertEqual(gc.load_zone(), self.ZONE)
+
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(gc.zone_request("clear=1"), "goal zone removed")
+                self.assertIsNone(gc.zone)
+                self.assertIsNone(gc.load_zone())
+
+                with open(gc.ZONE_FILE, "w") as f:
+                    f.write("{broken")
+                self.assertIsNone(gc.load_zone())
+            finally:
+                gc.zone = None
+                os.chdir(old)
 
 
 @unittest.skipUnless(REAL_CV2, "needs OpenCV")

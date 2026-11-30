@@ -539,6 +539,38 @@ test("the server relays the camera stream", async () => {
     }
 });
 
+test("goal zone and held beam reasons reach the dashboard", async () => {
+    const { server, dashboard } = await setup();
+    const board = new Board(server.boardPort);
+    const cases = [
+        ["outside", "not_in_goal"], ["inside_before", "ball_already_in"],
+        ["no_zone", "zone_not_calibrated"], ["confident", "beam_blocked"]
+    ];
+
+    try {
+        await board.ready;
+        board.send("STATUS monitoring yolo ok -");
+
+        for (let i = 0; i < cases.length; ++i) {
+            const [camera, reason] = cases[i];
+            const id = `2500-${i + 1}`;
+            board.send(`EVENT ${id} ir`);
+            board.send(`CAMERA ${id} ${camera} pending`);
+            board.send(`AWAITING ${id} ${reason}`);
+            const state = await dashboard.state((s) => s.pending && s.pending.id === id &&
+                s.pending.phase === "awaiting" && s.pending.camera === camera, reason);
+            assert.strictEqual(state.pending.reason, reason);
+            dashboard.emit("decision", { id, result: "NO GOAL" });
+            await board.take(`DECISION ${id} NO_GOAL`);
+            await dashboard.state((s) => !s.pending, `${reason} decided`);
+        }
+    } finally {
+        board.close();
+        dashboard.close();
+        server.close();
+    }
+});
+
 test("IR degraded status is shown", async () => {
     const { server, dashboard } = await setup();
     const board = new Board(server.boardPort);

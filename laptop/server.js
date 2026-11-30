@@ -9,10 +9,11 @@ const SOURCES = ["camera", "ir", "manual"];
 const BOARD_STATES = ["monitoring", "evaluating", "awaiting", "goal", "nogoal"];
 const CAMERA_STATES = ["yolo", "starting", "live", "file", "sim", "offline", "disabled"];
 const CAMERA_EVIDENCE = ["pending", "confident", "stationary", "low", "none", "insufficient",
-    "seen", "missed", "ignored", "unavailable"];
+    "seen", "missed", "ignored", "unavailable", "outside", "inside_before", "no_zone"];
 // Why an event waits for the referee.
 const AWAIT_REASONS = ["manual", "no_ball", "low_confidence", "ball_not_moving", "insufficient", "unverified",
-    "camera_busy", "camera_unavailable", "timeout"];
+    "camera_busy", "camera_unavailable", "timeout", "not_in_goal", "ball_already_in", "zone_not_calibrated",
+    "beam_blocked"];
 const CAMERA_REPLAY = ["pending", "ready", "unavailable"];
 const IR_STATES = ["ok", "degraded", "error", "disabled", "offline"];
 const REPLAY_ACTIONS = { next: "NEXT", prev: "PREV", play: "PLAY", pause: "PAUSE" };

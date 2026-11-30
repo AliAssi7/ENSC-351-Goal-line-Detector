@@ -19,8 +19,14 @@
 # for a udp trigger it also prints an EVIDENCE line (before the YES/NO line) listing every model
 # run in the replay window, so true_goal can decide whether the goal is certain enough to award
 # automatically. see evidence_line() below.
+#
+# goal zone: open  http://<board-ip>:8080/calibrate  and click the corners of the area inside the
+# goal. it is saved in goal_zone.json. every ball box is then marked IN GOAL (the whole box is
+# inside the zone), ON LINE (partly inside) or OUTSIDE, on the live view and in the EVIDENCE line.
+# true_goal only awards a goal by itself when the whole ball was seen inside the zone.
 
 import sys
+import json
 import math
 import os
 import time
@@ -31,6 +37,7 @@ from bisect import bisect_right
 from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 import cv2
 import numpy as np
@@ -50,6 +57,7 @@ SAVE_DIR = "replays"
 PHOTO_DIR = "photos"         # photos from the Save photo button and auto-save go here
 AUTO_PHOTO_EVERY = 1.0       # seconds between photos when auto-save is on
 CONF = db.CONF        # min score for a ball (0.4 unless you changed it in detect_ball.py)
+ZONE_FILE = "goal_zone.json"   # the goal zone from the /calibrate page
 
 cam = None
 det = None
@@ -59,6 +67,79 @@ viewers_lock = threading.Lock()
 photos_saved = 0              # how many photos are in the photos folder
 auto_photo = False            # true while auto-save is switched on
 photo_lock = threading.Lock()
+zone = None                   # goal zone corners [(x, y), ...] in camera pixels, None = not calibrated
+
+IN_GOAL, ON_LINE, OUTSIDE = 2, 1, 0
+PLACE_TEXT = {IN_GOAL: "IN GOAL", ON_LINE: "ON LINE", OUTSIDE: "OUTSIDE"}
+PLACE_COLOUR = {IN_GOAL: (0, 255, 0), ON_LINE: (0, 255, 255), OUTSIDE: (0, 0, 255)}   # bgr
+
+
+def inside(px, py, poly):
+    # is the point inside the polygon? (counts how many edges a line to the right crosses)
+    result = False
+    j = len(poly) - 1
+    for i in range(len(poly)):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if (yi > py) != (yj > py) and px < (xj - xi) * (py - yi) / (yj - yi) + xi:
+            result = not result
+        j = i
+    return result
+
+
+def ball_place(box, poly):
+    # IN_GOAL if all 4 corners of the ball box are inside the goal zone, ON_LINE if some of the
+    # box is, OUTSIDE if none of it is, None if there is no zone
+    if not poly:
+        return None
+    x, y, w, h = box
+    corners = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)]
+    n = sum(1 for cx, cy in corners if inside(cx, cy, poly))
+    if n == 4:
+        return IN_GOAL
+    if n > 0 or inside(x + w / 2, y + h / 2, poly):
+        return ON_LINE
+    return OUTSIDE
+
+
+def parse_zone(points):
+    # 3 to 8 corners, each [x, y] with whole numbers 0..9999. returns a list of (x, y) or None
+    try:
+        pts = [(int(x), int(y)) for x, y in points]
+    except (TypeError, ValueError):
+        return None
+    if not 3 <= len(pts) <= 8 or any(not (0 <= v < 10000) for p in pts for v in p):
+        return None
+    return pts
+
+
+def load_zone():
+    global zone
+    try:
+        with open(ZONE_FILE) as f:
+            zone = parse_zone(json.load(f)["points"])
+    except (OSError, ValueError, KeyError, TypeError):
+        zone = None
+    return zone
+
+
+def save_zone(pts):
+    global zone
+    if pts is None:
+        if os.path.exists(ZONE_FILE):
+            os.remove(ZONE_FILE)
+        zone = None
+        return
+    with open(ZONE_FILE + ".tmp", "w") as f:
+        json.dump({"points": [list(p) for p in pts]}, f)
+    os.replace(ZONE_FILE + ".tmp", ZONE_FILE)    # never leaves a half-written file
+    zone = pts
+
+
+def draw_zone(img, poly):
+    # the zone outline in light blue, its first edge (the goal line) in thick white
+    cv2.polylines(img, [np.array(poly, np.int32)], True, (255, 200, 0), 2)
+    cv2.line(img, tuple(poly[0]), tuple(poly[1]), (255, 255, 255), 3)
 
 
 class Camera:
@@ -121,7 +202,7 @@ class Detector:
         self.cam = camera
         self.last = None                 # (frame time, results) of the newest detection
         self.hist = deque(maxlen=300)    # (frame time, x, y, score) of the best ball in each run
-        self.runs_log = deque(maxlen=300)  # (frame time, score, x, y) of every finished run; 0, None, None = no ball
+        self.runs_log = deque(maxlen=300)  # (frame time, score, x, y, place) of every run; 0, None, None, None = no ball
         self.lock = threading.Lock()
         self.runs = 0
         self.ms = 0.0
@@ -153,9 +234,9 @@ class Detector:
                 if results:
                     (x, y, w, h), score = max(results, key=lambda r: r[1])
                     self.hist.append((t, x + w // 2, y + h // 2, score))
-                    self.runs_log.append((t, score, x + w // 2, y + h // 2))
+                    self.runs_log.append((t, score, x + w // 2, y + h // 2, ball_place((x, y, w, h), zone)))
                 else:
-                    self.runs_log.append((t, 0.0, None, None))
+                    self.runs_log.append((t, 0.0, None, None, None))
 
 
 class Replay:
@@ -222,13 +303,14 @@ class Replay:
 
 def evidence_line(runs, t0):
     # "EVIDENCE" and one item per finished model run in the replay window, oldest first:
-    #   ms:score        no ball (score 0)
-    #   ms:score:x:y    best ball, with its centre in pixels
+    #   ms:score              no ball (score 0)
+    #   ms:score:x:y          best ball, with its centre in pixels (no goal zone calibrated)
+    #   ms:score:x:y:place    ... and where its box was: 2 = IN GOAL, 1 = ON LINE, 0 = OUTSIDE
     # ms is from the trigger t0 (negative = before it). true_goal shifts it to the moment the
     # IR beam broke and judges the runs around that moment.
     items = []
     used = set()
-    for t, score, x, y in sorted(runs, key=lambda r: r[0]):
+    for t, score, x, y, place in sorted(runs, key=lambda r: r[0]):
         if not (t0 - PRE <= t <= t0 + POST) or t in used:
             continue
         used.add(t)
@@ -236,8 +318,10 @@ def evidence_line(runs, t0):
         score = math.floor(score * 1000) / 1000      # never round up past a threshold
         if x is None or score <= 0:
             items.append("%d:%.3f" % (ms, score))
-        else:
+        elif place is None:
             items.append("%d:%.3f:%d:%d" % (ms, score, x, y))
+        else:
+            items.append("%d:%.3f:%d:%d:%d" % (ms, score, x, y, place))
     return " ".join(["EVIDENCE"] + items)
 
 
@@ -331,14 +415,26 @@ def current_picture():
         return None
     t, f = item
     img = f.copy()                  # always draw on a copy, the original is in the replay buffer
+    poly = zone
+    if poly:
+        draw_zone(img, poly)
     last = det.last
     ball = False
     if last is not None and time.time() - last[0] < 0.7:
         # the model needs about 300 ms, so this box can trail a fast ball a little
         db.draw(img, last[1])
         ball = len(last[1]) > 0
+        if ball and poly:
+            # the best ball's place: the same check true_goal gets in the EVIDENCE line
+            (x, y, w, h), score = max(last[1], key=lambda r: r[1])
+            place = ball_place((x, y, w, h), poly)
+            cv2.rectangle(img, (x, y), (x + w, y + h), PLACE_COLOUR[place], 3)
+            cv2.putText(img, "%s %.2f" % (PLACE_TEXT[place], score), (x, max(15, y - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, PLACE_COLOUR[place], 2)
     text = "LIVE | cam %.0f fps | model %.0f ms | ball: %s | photos %d" % (
         cam.fps, det.ms, "yes" if ball else "no", photos_saved)
+    if not poly:
+        text += " | NO GOAL ZONE"
     if auto_photo:
         text += " | AUTO-SAVE ON"
     cv2.rectangle(img, (0, img.shape[0] - 26), (img.shape[1], img.shape[0]), (0, 0, 0), -1)
@@ -359,6 +455,7 @@ button { font-size:20px; padding:10px 24px; margin:12px; }
 <button onclick="call('/trigger')">Test GOAL replay</button>
 <button onclick="call('/photo')">Save photo</button>
 <button onclick="call('/auto')">Auto-save photos on/off</button>
+<button onclick="location.href='/calibrate'">Calibrate goal zone</button>
 <div id="msg"></div>
 <script>
 function call(url) {
@@ -367,6 +464,85 @@ function call(url) {
 </script>
 </body></html>
 """
+
+
+CALIBRATE_PAGE = b"""<!doctype html>
+<html><head><meta charset="utf-8"><title>Goal zone</title>
+<style>
+body { background:#111; color:#eee; font-family:sans-serif; text-align:center; margin:0; padding:12px; }
+p { max-width:780px; margin:8px auto; line-height:1.4; }
+#wrap { position:relative; display:inline-block; }
+#cam { display:block; max-width:100%; border:2px solid #444; cursor:crosshair; }
+#pts { position:absolute; left:2px; top:2px; pointer-events:none; }
+button { font-size:18px; padding:8px 18px; margin:8px; }
+</style></head>
+<body>
+<h2>Goal zone calibration</h2>
+<p>Click the corners of the area inside the goal, going round it: <b>first the two ends of the goal
+line</b>, then the back corners (3 to 8 points). Only the goal line has to be exact: make the back
+and sides generous, past the posts and the net. Then press Save.</p>
+<p>Check it with the ball: wholly over the line its box must say <b style="color:#0f0">IN GOAL</b>,
+touching the line <b style="color:#ff0">ON LINE</b>, in front of it <b style="color:#f44">OUTSIDE</b>.
+The saved zone is drawn in blue, the goal line in white.</p>
+<div id="wrap"><img id="cam" src="/stream"><canvas id="pts"></canvas></div>
+<button onclick="pts.pop(); draw()">Undo point</button>
+<button onclick="pts = []; draw()">Start again</button>
+<button onclick="save()">Save zone</button>
+<button onclick="if (confirm('Remove the saved goal zone?')) send('/zone?clear=1')">Remove zone</button>
+<button onclick="location.href='/'">Back</button>
+<div id="msg"></div>
+<script>
+let pts = [];
+const img = document.getElementById('cam'), canvas = document.getElementById('pts');
+function scale() { return img.naturalWidth ? img.naturalWidth / img.clientWidth : 1 }
+img.addEventListener('click', e => {
+  const r = img.getBoundingClientRect(), s = scale();
+  pts.push([Math.round((e.clientX - r.left - img.clientLeft) * s),
+            Math.round((e.clientY - r.top - img.clientTop) * s)]);
+  draw();
+});
+function draw() {
+  canvas.width = img.clientWidth; canvas.height = img.clientHeight;
+  const c = canvas.getContext('2d'), s = scale();
+  c.lineWidth = 2; c.strokeStyle = c.fillStyle = '#f0f'; c.font = '16px sans-serif';
+  if (pts.length > 1) {
+    c.beginPath();
+    pts.forEach((p, i) => i ? c.lineTo(p[0] / s, p[1] / s) : c.moveTo(p[0] / s, p[1] / s));
+    if (pts.length > 2) c.closePath();
+    c.stroke();
+  }
+  pts.forEach((p, i) => { c.beginPath(); c.arc(p[0] / s, p[1] / s, 5, 0, 7); c.fill(); c.fillText(i + 1, p[0] / s + 8, p[1] / s - 8) });
+  document.getElementById('msg').textContent = pts.length ? pts.length + ' point(s), not saved yet' : '';
+}
+function send(url) {
+  fetch(url).then(r => r.text()).then(t => { pts = []; draw(); document.getElementById('msg').textContent = t });
+}
+function save() {
+  if (pts.length < 3) { document.getElementById('msg').textContent = 'click at least 3 corners first'; return }
+  send('/zone?points=' + pts.map(p => p.join(',')).join(';'));
+}
+window.addEventListener('resize', draw);
+</script>
+</body></html>
+"""
+
+
+def zone_request(query):
+    # /zone?points=x,y;x,y;x,y;...  saves the goal zone,  /zone?clear=1  removes it
+    args = parse_qs(query)
+    if "clear" in args:
+        save_zone(None)
+        print("goal zone removed: true_goal will not award goals by itself")
+        return "goal zone removed"
+    try:
+        pts = parse_zone([p.split(",") for p in args["points"][0].split(";")])
+    except (KeyError, IndexError):
+        pts = None
+    if pts is None:
+        return "not saved: give 3 to 8 corners as x,y;x,y;..."
+    save_zone(pts)
+    print("goal zone saved in %s: %s" % (ZONE_FILE, pts))
+    return "goal zone saved (%d corners)" % len(pts)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -382,8 +558,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         global auto_photo
+        url = urlsplit(self.path)
         if self.path == "/":
             self.reply(PAGE, "text/html")
+        elif url.path == "/calibrate":
+            self.reply(CALIBRATE_PAGE, "text/html")
+        elif url.path == "/zone":
+            self.reply(zone_request(url.query).encode())
         elif self.path == "/stream":
             self.stream()
         elif self.path == "/trigger":
@@ -472,6 +653,10 @@ def main():
     if not cam.ok:
         print("cant open camera", source)
         return
+    if load_zone():
+        print("goal zone from %s: %s" % (ZONE_FILE, zone))
+    else:
+        print("no goal zone calibrated: true_goal will send every goal to the referee. open /calibrate")
     det = Detector(cam)
     replay = Replay(cam, det)
     if os.path.isdir(PHOTO_DIR):
@@ -488,6 +673,7 @@ def main():
 
     print("live view: open  http://%s:%d  in the browser on your PC" % (my_ip(), WEB_PORT))
     print("replay trigger: send the text goal as udp to 127.0.0.1:%d (or press the button on the page)" % TRIGGER_PORT)
+    print("goal zone: open  http://%s:%d/calibrate" % (my_ip(), WEB_PORT))
     print("press ctrl+c to stop")
 
     last_runs = 0
