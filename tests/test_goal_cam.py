@@ -101,7 +101,48 @@ class EvidenceLine(unittest.TestCase):
         self.assertEqual(self.line([(999.0, 1.0, 1, 1)]), "EVIDENCE -1000:1.000:1:1")
 
 
+# The grammar of true_goal's parser (src/goalcam.cpp, parseRun).
+RUN = re.compile(r"^RUN \d+ [01]\.\d{3}( \d+ \d+)?$")
+
+
+class RunLine(unittest.TestCase):
+    def test_format_matches_true_goal_parser(self):
+        self.assertEqual(gc.run_line(1764400000.1234, 0.9126, 320, 241), "RUN 1764400000123 0.912 320 241")
+        self.assertEqual(gc.run_line(1764400000.5, 0.0, None, None), "RUN 1764400000500 0.000")
+        self.assertEqual(gc.run_line(1764400000.5, 0.7499, 1, 2), "RUN 1764400000500 0.749 1 2")
+        for line in (gc.run_line(1.0, 0.9, 3, 4), gc.run_line(2.0, 0.0, None, None)):
+            self.assertRegex(line, RUN)
+
+
 class DetectorRuns(unittest.TestCase):
+    def test_every_finished_run_is_printed_straight_away(self):
+        cam = FakeCamera()
+        old = gc.STREAM_RUNS
+        gc.STREAM_RUNS = True
+        out = io.StringIO()
+        det = None
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                det = gc.Detector(cam)
+                fake_db.next_result = [((300, 200, 40, 40), 0.87)]
+                cam.show(200.0)
+                self.assertTrue(wait_for(lambda: "RUN 200000" in out.getvalue()))
+                fake_db.next_result = RuntimeError("model failed")
+                calls = fake_db.calls
+                cam.show(200.3)
+                self.assertTrue(wait_for(lambda: fake_db.calls == calls + 1))
+                fake_db.next_result = []
+                cam.show(200.6)
+                self.assertTrue(wait_for(lambda: "RUN 200600" in out.getvalue()))
+        finally:
+            gc.STREAM_RUNS = old
+            if det:
+                det.alive = False
+            fake_db.next_result = []
+            time.sleep(1.1)
+        lines = [l for l in out.getvalue().splitlines() if l.startswith("RUN")]
+        self.assertEqual(lines, ["RUN 200000 0.870 320 220", "RUN 200600 0.000"])
+
     def test_every_finished_run_once_and_no_failed_runs(self):
         cam = FakeCamera()
         det = gc.Detector(cam)

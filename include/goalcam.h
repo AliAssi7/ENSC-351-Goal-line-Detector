@@ -61,6 +61,24 @@ Evidence evaluate(const std::vector<Inference>& runs, int breakOffsetMs);
 // dtMs:confidence:x:y. Returns false if malformed.
 bool parseEvidence(const std::string& line, std::vector<Inference>& runs);
 
+// One finished model run from a "RUN <ms since 1970> <confidence> [x y]" line,
+// which goal_cam.py prints the moment each run finishes.
+struct Run {
+    long long timeMs;
+    double confidence;
+    bool hasPosition = false;
+    int x = 0;
+    int y = 0;
+};
+bool parseRun(const std::string& line, Run& run);
+
+// The live decision for one event (times in ms since 1970): "confident" as soon
+// as a ball is seen at kAutoConfidence from 0.5 s before to 4 s after the beam
+// broke, unless it is a ball already lying at that spot before the break.
+// Until 4 s after the break (plus the model's delay) it is "pending"; then
+// "none", "low", "stationary" or "insufficient".
+Evidence liveCheck(const std::vector<Run>& runs, long long breakMs, long long nowMs);
+
 // replay: pending or unavailable; a delivered clip is reported through clip.
 struct Callbacks {
     std::function<void(const std::string& status)> status;   // starting, yolo, offline

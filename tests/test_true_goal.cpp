@@ -1038,6 +1038,78 @@ static void testEvaluate()
     CHECK(!goalcam::parseEvidence("cam 15 fps", runs));
 }
 
+static goalcam::Run seen(long long t, double c, int x, int y)
+{
+    goalcam::Run r{t, c};
+    r.hasPosition = true;
+    r.x = x;
+    r.y = y;
+    return r;
+}
+
+static void testLiveCheck()
+{
+    using goalcam::liveCheck;
+    const long long B = 1000000;     // beam break, ms since 1970
+    std::vector<goalcam::Run> runs;
+    auto every300 = [&](long long from, long long to, std::function<goalcam::Run(long long)> at) {
+        for (long long t = from; t <= to; t += 300)
+            runs.push_back(at(t));
+    };
+    auto none = [](long long t) { return goalcam::Run{t, 0}; };
+
+    // A ball seen right after the break: a goal at once.
+    every300(B - 2000, B + 100, none);
+    runs.push_back(seen(B + 300, 0.9, 320, 240));
+    goalcam::Evidence e = liveCheck(runs, B, B + 600);
+    CHECK(e.result == "confident" && e.firstMs == 300 && std::abs(e.best - 0.9) < 1e-9);
+
+    // The ball only shows up 3.5 s after the break (e.g. in the net): still a goal, then.
+    runs.clear();
+    every300(B - 2000, B + 3200, none);
+    CHECK(liveCheck(runs, B, B + 3300).result == "pending");
+    runs.push_back(seen(B + 3500, 0.8, 400, 300));
+    CHECK(liveCheck(runs, B, B + 3800).result == "confident");
+
+    // Nothing seen: pending until 4 s + the model delay, then no ball.
+    runs.clear();
+    every300(B - 2000, B + 4600, none);
+    CHECK(liveCheck(runs, B, B + 4699).result == "pending");
+    CHECK(liveCheck(runs, B, B + 4700).result == "none");
+
+    // A spare ball lying at the same spot since before the break does not count...
+    runs.clear();
+    every300(B - 2000, B + 4600, [](long long t) { return seen(t, 0.95, 500, 400); });
+    CHECK(liveCheck(runs, B, B + 2000).result == "pending");
+    CHECK(liveCheck(runs, B, B + 4700).result == "stationary");
+    // ...but the real ball appearing elsewhere does.
+    runs.push_back(seen(B + 1000, 0.85, 120, 200));
+    CHECK(liveCheck(runs, B, B + 1300).result == "confident");
+
+    // A ball seen only well before the break, after the window, or below 75 %.
+    runs.clear();
+    every300(B - 2000, B + 4600, none);
+    runs.push_back(seen(B - 1000, 0.95, 100, 100));
+    runs.push_back(seen(B + 4400, 0.95, 300, 100));
+    runs.push_back(seen(B + 1000, 0.74, 200, 100));
+    e = liveCheck(runs, B, B + 4700);
+    CHECK(e.result == "low" && e.ballRuns == 0);
+
+    // The camera barely ran: too little to judge.
+    runs = {goalcam::Run{B + 100, 0}, goalcam::Run{B + 2000, 0}};
+    CHECK(liveCheck(runs, B, B + 4700).result == "insufficient");
+    CHECK(liveCheck({}, B, B + 4700).result == "insufficient");
+
+    goalcam::Run r{};
+    CHECK(goalcam::parseRun("RUN 1764400000123 0.912 320 241", r));
+    CHECK(r.timeMs == 1764400000123LL && std::abs(r.confidence - 0.912) < 1e-9 && r.hasPosition && r.y == 241);
+    CHECK(goalcam::parseRun("RUN 1764400000123 0.000", r) && !r.hasPosition);
+    CHECK(!goalcam::parseRun("RUN 1764400000123", r));
+    CHECK(!goalcam::parseRun("RUN 1764400000123 1.5", r));
+    CHECK(!goalcam::parseRun("RUN 1764400000123 0.5 3", r));
+    CHECK(!goalcam::parseRun("RUN x 0.5", r));
+}
+
 static void checkBlast(const gpio_mock::Burst& b, int ms)
 {
     const int hz = 2000;
@@ -1853,6 +1925,72 @@ static void testGoalCamAdapter()
         CHECK(ev.evidence.size() == 9 && ev.evidence[8] == "E8 missed pending");
     }
 
+    // A goal_cam.py printing RUN lines: decided the moment the ball is seen,
+    // without waiting for the replay or its EVIDENCE line.
+    auto wall = [] {
+        return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    };
+    long long now = wall();
+    goalcam::capture("L1", 1000);
+    appendLine(log, "GOAL trigger from udp message, recording 1.5 more seconds");
+    appendLine(log, "RUN " + std::to_string(now - 1200) + " 0.000");
+    appendLine(log, "RUN " + std::to_string(now - 900) + " 0.000");
+    sleepMs(400);
+    {
+        std::lock_guard<std::mutex> l(ev.m);
+        CHECK(ev.evidence.size() == 9);              // nothing seen yet: still looking
+    }
+    appendLine(log, "RUN " + std::to_string(wall()) + " 0.880 330 250");
+    sleepMs(400);
+    {
+        std::lock_guard<std::mutex> l(ev.m);
+        CHECK(ev.evidence.size() == 10 && startsWith(ev.evidence[9], "L1 confident"));
+    }
+    appendLine(log, "EVIDENCE -900:0.000 -600:0.000");
+    appendLine(log, "GOAL - camera saw the ball: NO (40 frames, 0 ball detections)");
+    sleepMs(400);
+    {
+        std::lock_guard<std::mutex> l(ev.m);
+        CHECK(ev.evidence.size() == 10);             // the later lines do not change it
+    }
+
+    // A trigger ignored by the replay cooldown still gets a live decision (no replay).
+    // (Later events break at the trigger time, so L1's ball, 0.8 s earlier, is not theirs.)
+    goalcam::capture("L2", 0);
+    appendLine(log, "goal trigger from udp message ignored (too soon after the last one)");
+    sleepMs(400);
+    {
+        std::lock_guard<std::mutex> l(ev.m);
+        CHECK(ev.evidence.size() == 11 && ev.evidence[10] == "L2 pending unavailable");
+    }
+    appendLine(log, "RUN " + std::to_string(wall()) + " 0.950 200 200");
+    sleepMs(400);
+    {
+        std::lock_guard<std::mutex> l(ev.m);
+        CHECK(ev.evidence.size() == 12 && startsWith(ev.evidence[11], "L2 confident") &&
+              ev.evidence[11].find("unavailable") != std::string::npos);
+    }
+
+    // Nothing seen within 4 s of the break: decided as no ball at the deadline.
+    sleepMs(800);
+    goalcam::capture("L3", 0);
+    appendLine(log, "GOAL trigger from udp message, recording 1.5 more seconds");
+    long long b3 = wall();
+    for (int i = 0; i < 6; ++i)
+        appendLine(log, "RUN " + std::to_string(b3 - 900 + i * 300) + " 0.000");
+    // (This test's 1.5 s replay timeout only marks the replay unavailable.)
+    sleepMs(4000);
+    {
+        std::lock_guard<std::mutex> l(ev.m);
+        CHECK(ev.evidence.size() == 13 && ev.evidence[12] == "L3 pending unavailable");
+    }
+    sleepMs(1100);
+    {
+        std::lock_guard<std::mutex> l(ev.m);
+        CHECK(ev.evidence.size() == 14 && startsWith(ev.evidence[13], "L3 none"));
+    }
+
     appendLine(log, "camera stopped giving frames");
     sleepMs(500);
     CHECK(ev.lastStatus() == "offline");
@@ -2037,6 +2175,7 @@ int main()
     testController();
     testHybrid();
     testEvaluate();
+    testLiveCheck();
     testBuzzerWhistle();
     testBeamCheck();
     testIrThread();

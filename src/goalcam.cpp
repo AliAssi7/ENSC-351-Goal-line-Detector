@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <ctime>
 #include <fstream>
 #include <iostream>
@@ -42,6 +43,12 @@ static const int kMinBallMovePx = 40;       // a ball that crossed the line move
 static const int kWindowBeforeMs = 1500;    // window around the beam break
 static const int kWindowAfterMs = 1000;
 
+// Live decision (goal_cam.py's RUN lines): a goal as soon as the ball is seen.
+static const int kLookBeforeMs = 500;       // ball seen this soon before the break counts
+static const int kLookAfterMs = 4000;       // how long after the break the camera keeps looking
+static const int kModelDelayMs = 700;       // a run is reported this long after its frame
+static const int kParkedMs = 2000;          // a ball already lying there this long before the break
+
 static Config config;
 static Callbacks callbacks;
 static std::thread worker;
@@ -53,6 +60,7 @@ struct Pending {
     long long since = 0;
     time_t sentAt = 0;
     int breakOffsetMs = 0;
+    long long breakWallMs = 0;
     Evidence details;
     bool acknowledged = false;
     bool accepted = false;
@@ -64,6 +72,14 @@ struct Pending {
 
 static std::mutex mutex;
 static Pending pending;
+static std::deque<Run> recentRuns;      // the last 20 s of RUN lines
+static bool streaming = false;          // this goal_cam.py prints RUN lines
+
+static long long wallMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
 
 static long long nowMs()
 {
@@ -275,6 +291,112 @@ bool parseEvidence(const std::string& line, std::vector<Inference>& runs)
     return true;
 }
 
+bool parseRun(const std::string& line, Run& run)
+{
+    int used = 0;
+    int fields = std::sscanf(line.c_str(), "RUN %lld %lf%n %d %d%n", &run.timeMs, &run.confidence, &used,
+                             &run.x, &run.y, &used);
+
+    if ((fields != 2 && fields != 4) || used != int(line.size()) ||
+        !(run.confidence >= 0 && run.confidence <= 1))
+        return false;
+
+    run.hasPosition = fields == 4;
+    return true;
+}
+
+// A confident ball at the same spot shortly before the break (a spare ball lying in view).
+static bool parked(const std::vector<Run>& runs, const Run& ball, long long breakMs)
+{
+    for (const Run& r : runs)
+    {
+        long long t = r.timeMs - breakMs;
+        if (t < -kParkedMs || t >= -kLookBeforeMs || r.confidence < kAutoConfidence)
+            continue;
+        if (!r.hasPosition || !ball.hasPosition || std::hypot(r.x - ball.x, r.y - ball.y) < kMinBallMovePx)
+            return true;
+    }
+    return false;
+}
+
+Evidence liveCheck(const std::vector<Run>& runs, long long breakMs, long long nowMs)
+{
+    Evidence e;
+    bool anyBall = false;
+    bool parkedBall = false;
+
+    e.measured = true;
+
+    for (const Run& run : runs)
+    {
+        long long t = run.timeMs - breakMs;
+        if (t < -kLookBeforeMs || t > kLookAfterMs)
+            continue;
+
+        ++e.runs;
+        e.best = std::max(e.best, run.confidence);
+
+        if (run.confidence > 0)
+        {
+            e.firstMs = anyBall ? std::min(e.firstMs, int(t)) : int(t);
+            e.lastMs = anyBall ? std::max(e.lastMs, int(t)) : int(t);
+            anyBall = true;
+        }
+
+        if (run.confidence < kAutoConfidence)
+            continue;
+
+        if (parked(runs, run, breakMs))
+        {
+            parkedBall = true;
+            continue;
+        }
+
+        // Seen: decide now.
+        e.ballRuns = 1;
+        e.firstMs = e.lastMs = int(t);
+        e.result = "confident";
+        return e;
+    }
+
+    if (nowMs < breakMs + kLookAfterMs + kModelDelayMs)
+        e.result = "pending";
+    else if (parkedBall)
+        e.result = "stationary";
+    else if (e.runs < kMinRuns)
+        e.result = "insufficient";
+    else
+        e.result = anyBall ? "low" : "none";
+
+    return e;
+}
+
+// Decides the pending event from the RUN lines, as soon as it can.
+static void checkLive()
+{
+    std::string id, replay;
+    Evidence evidence;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        Pending& p = pending;
+
+        if (p.id.empty() || !streaming || p.evidence != "pending")
+            return;
+
+        evidence = liveCheck(std::vector<Run>(recentRuns.begin(), recentRuns.end()), p.breakWallMs, wallMs());
+        if (evidence.result == "pending")
+            return;
+
+        p.details = evidence;
+        p.evidence = evidence.result;
+        id = p.id;
+        replay = p.replay;
+    }
+
+    report(id, evidence, replay);
+}
+
 bool capture(const std::string& eventId, int breakOffsetMs)
 {
     {
@@ -282,6 +404,7 @@ bool capture(const std::string& eventId, int breakOffsetMs)
         pending = Pending();
         pending.id = eventId;
         pending.breakOffsetMs = breakOffsetMs;
+        pending.breakWallMs = wallMs() - breakOffsetMs;
         pending.since = nowMs();
         pending.sentAt = time(nullptr);
         pending.clipDone = false;
@@ -301,16 +424,33 @@ bool capture(const std::string& eventId, int breakOffsetMs)
 
     bool sent = sendto(s, "goal", 4, 0, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 4;
     close(s);
+    // No checkLive() here: the caller holds the controller's lock. The worker
+    // checks within 200 ms (the ball may already have been seen).
     return sent;
 }
 
 // goal_cam.py's output is for people, so anything unrecognised is ignored.
-// EVIDENCE or YES/NO only count after goal_cam.py has accepted this event's
-// trigger, so a late line from the previous replay is never attributed to it.
-// EVIDENCE is printed before YES/NO, and the first answer wins.
+// With RUN lines the decision is live (checkLive); otherwise (an older
+// goal_cam.py) EVIDENCE or YES/NO decide, and only after goal_cam.py has
+// accepted this event's trigger, so a late line from the previous replay is
+// never attributed to it. EVIDENCE is printed before YES/NO; the first wins.
 static void parseLine(const std::string& line)
 {
     auto has = [&](const char* text) { return line.find(text) != std::string::npos; };
+
+    Run run;
+    if (line.rfind("RUN ", 0) == 0 && parseRun(line, run))
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            streaming = true;
+            recentRuns.push_back(run);
+            while (!recentRuns.empty() && recentRuns.front().timeMs < run.timeMs - 20000)
+                recentRuns.pop_front();
+        }
+        checkLive();
+        return;
+    }
 
     double fps, ms;
     if (std::sscanf(line.c_str(), "cam %lf fps | model %lf ms", &fps, &ms) == 2)
@@ -348,9 +488,11 @@ static void parseLine(const std::string& line)
         {
             p.acknowledged = true;
 
+            // A trigger ignored in the cooldown has no replay; the live check still decides.
             if (has("ignored"))
             {
-                p.evidence = "ignored";
+                if (!streaming)
+                    p.evidence = "ignored";
                 p.replay = "unavailable";
                 p.clipDone = true;
             }
@@ -358,6 +500,10 @@ static void parseLine(const std::string& line)
             {
                 p.accepted = has("GOAL trigger");
             }
+        }
+        else if (streaming && !has("not enough video"))
+        {
+            // The live check decides; EVIDENCE and YES/NO are not needed.
         }
         else if (p.accepted && p.evidence == "pending" && line.rfind("EVIDENCE", 0) == 0)
         {
@@ -383,7 +529,8 @@ static void parseLine(const std::string& line)
         }
         else if (p.accepted && !p.clipDone && has("not enough video"))
         {
-            p.evidence = "insufficient";
+            if (!streaming)
+                p.evidence = "insufficient";
             p.replay = "unavailable";
             p.clipDone = true;
         }
@@ -420,7 +567,7 @@ static void checkClip()
         {
             p.clipDone = true;
             p.replay = "unavailable";
-            if (p.evidence == "pending")
+            if (p.evidence == "pending" && !streaming)     // with RUN lines checkLive decides
                 p.evidence = "unavailable";
             evidence = p.details;
             evidence.result = p.evidence;
@@ -627,9 +774,15 @@ static void run()
                 long long started = nowMs();
                 bool announced = false;
 
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    streaming = false;      // until this copy prints RUN lines
+                }
+
                 while (running)
                 {
                     checkClip();
+                    checkLive();
 
                     if (!announced && nowMs() - started > 3000)
                     {
@@ -654,7 +807,8 @@ static void run()
                     {
                         std::string line = buffer.substr(0, end);
                         buffer.erase(0, end + 1);
-                        std::cout << "[goal_cam] " << line << "\n";
+                        if (line.rfind("RUN ", 0) != 0)     // about 3 a second: kept off the console
+                            std::cout << "[goal_cam] " << line << "\n";
                         parseLine(line);
                     }
                 }
@@ -689,6 +843,7 @@ static void run()
         for (int i = 0; i < waitS * 10 && running; ++i)
         {
             checkClip();
+            checkLive();
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
