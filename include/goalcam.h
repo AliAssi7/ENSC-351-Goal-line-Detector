@@ -38,15 +38,14 @@ struct Inference {
 
 // What the camera saw around one event. result is one of:
 //   pending
-//   confident     enough runs, and a ball at kAutoConfidence whose whole box was
-//                 inside the goal zone after the beam broke, at a spot where no
-//                 earlier run saw a ball (it moved there)
-//   outside       a confident ball, but never wholly inside the goal zone after
-//                 the break (e.g. it touched the line and came back out)
-//   inside_before a ball was already inside the goal zone before the beam broke
-//                 (e.g. leaving the goal, or a spare ball)
-//   stationary    a confident ball in the goal, but at a spot where a ball already was
-//   no_zone       a confident ball, but no goal zone is calibrated
+//   confident     enough runs, and a ball at kAutoConfidence that moved (at a spot
+//                 where no earlier run saw one, or 40 px across confident runs);
+//                 with a goal zone also: wholly in the goal after the break, or
+//                 not seen at all after it
+//   outside       after the break the ball was only seen on the line or outside
+//                 the goal, never wholly in it (touched the line and pulled back)
+//   inside_before a ball was wholly in the goal before the break (leaving it)
+//   stationary    a confident ball that does not move (e.g. a spare ball lying in view)
 //   low           ball seen, but not confidently enough
 //   none          enough runs, no ball
 //   insufficient  too few runs, or too little video for a replay

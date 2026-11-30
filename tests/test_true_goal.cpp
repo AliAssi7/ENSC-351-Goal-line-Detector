@@ -19,8 +19,10 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -963,7 +965,7 @@ static void testEvaluate()
     // dtMs -1000 is the moment of the break.
     auto judge = [](std::vector<goalcam::Inference> runs) { return goalcam::evaluate(runs, 1000); };
 
-    // On the line at the break, then wholly in the goal: an automatic goal.
+    // In front of the line, then wholly in the goal: an automatic goal.
     goalcam::Evidence e = judge({{-1600, 0}, seen(-1300, 0.91, 200, 240, OnLine),
                                  seen(-1000, 0.82, 290, 250, InGoal), {-700, 0}, seen(-400, 0.4, 400, 260, InGoal)});
     CHECK(e.result == "confident" && e.measured);
@@ -973,48 +975,53 @@ static void testEvaluate()
     // Real goals on the board: seen moving at 60-75 %, often in one run.
     CHECK(judge({{-2400, 0}, {-2100, 0}, {-1800, 0}, {-1500, 0}, seen(-800, 0.62, 300, 240, InGoal), {-500, 0}})
               .result == "confident");
-    CHECK(judge({{-2400, 0}, seen(-1500, 0.66, 100, 240, Outside), {-1200, 0}, seen(-700, 0.71, 330, 240, InGoal)})
+    // Seen only on the way in, then lying still in the net (not detected): a goal.
+    CHECK(judge({{-2400, 0}, {-2100, 0}, seen(-1200, 0.66, 300, 360, Outside), {-900, 0}, {-600, 0}})
               .result == "confident");
+    CHECK(judge({{-2400, 0}, {-2100, 0}, seen(-1050, 0.7, 300, 310, OnLine), {-750, 0}, {-450, 0}})
+              .result == "confident");
+    // First seen in the net 2 s after the break: the camera has until 2.5 s.
+    CHECK(judge({{-2400, 0}, {-1800, 0}, {-1200, 0}, {-600, 0}, {0, 0}, seen(1000, 0.64, 300, 120, InGoal)})
+              .result == "confident");
+    // ...but not later than that.
+    CHECK(judge({{-2400, 0}, {-1800, 0}, {-1200, 0}, seen(1600, 0.64, 300, 120, InGoal)}).result == "none");
 
     // The ball wholly enters, then bounces back out: still a goal.
     CHECK(judge({{-2100, 0}, {-1500, 0}, seen(-800, 0.7, 300, 240, InGoal), seen(-500, 0.66, 200, 240, OnLine),
-                 seen(-200, 0.6, 100, 240, Outside)}).result == "confident");
+                 seen(-200, 0.6, 100, 400, Outside)}).result == "confident");
 
-    // The ball touches the line and is pulled back out: never wholly in the goal.
-    e = judge({{-2100, 0}, seen(-1500, 0.7, 100, 240, Outside), seen(-900, 0.72, 200, 240, OnLine),
-               seen(-600, 0.68, 150, 240, Outside), {-300, 0}});
+    // The ball touches the line and is pulled back out: never in the goal.
+    e = judge({{-2100, 0}, seen(-1500, 0.7, 300, 400, Outside), seen(-900, 0.72, 300, 300, OnLine),
+               seen(-600, 0.68, 300, 420, Outside), {-300, 0}});
     CHECK(e.result == "outside");
-    // ...even if it is seen across the line at 95 %, and moving.
-    CHECK(judge({{-2100, 0}, {-1500, 0}, seen(-900, 0.95, 200, 240, OnLine), seen(-600, 0.95, 260, 240, OnLine)})
+    // ...even when the way back out is only seen weakly.
+    CHECK(judge({{-2100, 0}, seen(-1100, 0.72, 300, 300, OnLine), seen(-700, 0.45, 300, 420, Outside), {-400, 0}})
               .result == "outside");
+    // Seen in front of the line just after the break (timing): not "came back out".
+    CHECK(judge({{-2100, 0}, {-1800, 0}, seen(-970, 0.7, 300, 330, Outside), {-700, 0}}).result == "confident");
 
-    // The ball leaves the goal across the line: it was in the goal before the break.
-    CHECK(judge({{-2100, 0}, seen(-1600, 0.7, 300, 240, InGoal), seen(-900, 0.65, 200, 240, OnLine),
-                 seen(-600, 0.6, 100, 240, Outside)}).result == "inside_before");
-    // ...even if only weakly seen in there, and back in the goal afterwards.
-    CHECK(judge({{-2100, 0}, seen(-1600, 0.45, 300, 240, InGoal), {-1300, 0}, seen(-700, 0.9, 420, 250, InGoal)})
-              .result == "inside_before");
-    // Wholly in the goal 40 ms before the break is allowed (timing), 60 ms is not.
-    CHECK(judge({{-2100, 0}, {-1800, 0}, seen(-1040, 0.7, 300, 240, InGoal), {-700, 0}}).result == "confident");
-    CHECK(judge({{-2100, 0}, {-1800, 0}, seen(-1060, 0.7, 300, 240, InGoal), {-700, 0}}).result == "inside_before");
+    // The ball leaves the goal across the line.
+    CHECK(judge({{-2100, 0}, seen(-1600, 0.7, 300, 150, InGoal), seen(-900, 0.65, 300, 300, OnLine),
+                 seen(-600, 0.6, 300, 420, Outside)}).result == "inside_before");
 
-    // A ball lying still in the goal for the whole replay (a spare ball): not a goal.
-    CHECK(judge({seen(-4000, 0.9, 500, 400, InGoal), seen(-2400, 0.9, 502, 401, InGoal),
-                 seen(-1800, 0.9, 501, 399, InGoal), seen(-800, 0.9, 500, 400, InGoal),
-                 seen(-500, 0.9, 499, 400, InGoal)}).result == "inside_before");
-    // In the goal only after the break, but where a ball was already seen: not moving.
-    CHECK(judge({seen(-2400, 0.45, 300, 240, OnLine), {-1800, 0}, seen(-700, 0.9, 305, 242, InGoal), {-400, 0}})
+    // Without a goal zone (old goal_cam.py, or not calibrated) a moving ball is enough.
+    CHECK(judge({{-2100, 0}, ball(-1500, 0.9, 100, 240), ball(-700, 0.9, 300, 240), {-400, 0}}).result == "confident");
+    CHECK(judge({{-2100, 0}, {-1800, 0}, ball(-1500, 0.62, 300, 240), {-1200, 0}}).result == "confident");
+    CHECK(judge({{-1800, 0.95}, {-1500, 0.95}, {-1200, 0}}).result == "stationary");
+
+    // A spare ball lying still for the whole replay, even at 90 %: not a goal.
+    e = judge({seen(-4000, 0.9, 500, 400, Outside), seen(-3600, 0.9, 502, 401, Outside),
+               seen(-1800, 0.9, 501, 399, Outside), seen(-1500, 0.9, 500, 400, Outside),
+               seen(-1200, 0.9, 499, 400, Outside)});
+    CHECK(e.result == "stationary" && e.movePx < 40);
+    CHECK(judge({seen(-4000, 0.45, 300, 150, InGoal), {-1800, 0}, seen(-1500, 0.9, 305, 152, InGoal), {-1200, 0}})
               .result == "stationary");
-
-    // No goal zone calibrated (the old EVIDENCE format): the referee decides.
-    CHECK(judge({{-2100, 0}, ball(-1500, 0.9, 100, 240), ball(-700, 0.9, 300, 240), {-400, 0}}).result == "no_zone");
-    CHECK(judge({{-1800, 0.95}, {-1500, 0.95}, {-1200, 0}}).result == "no_zone");
 
     // One confident run listed twice counts once.
     e = judge({{-2100, 0}, seen(-800, 0.91, 300, 240, InGoal), seen(-800, 0.91, 300, 240, InGoal),
                seen(-500, 0.3, 350, 240, InGoal), {-200, 0}});
     CHECK(e.result == "confident" && e.ballRuns == 1 && e.runs == 4);
-    // Just under the 55 % bar, wholly in the goal.
+    // Just under the 55 % bar.
     CHECK(judge({{-2100, 0}, seen(-800, 0.549, 300, 240, InGoal), seen(-500, 0.549, 350, 240, InGoal), {-200, 0}})
               .result == "low");
     // A hand: no ball at all.
@@ -1022,26 +1029,26 @@ static void testEvaluate()
 
     // The diagnostic notes give one line per run in the window and the reason.
     std::vector<std::string> notes;
-    goalcam::evaluate({{-2100, 0}, seen(-1300, 0.7, 200, 240, OnLine), seen(-700, 0.66, 300, 240, InGoal)}, 1000, &notes);
+    goalcam::evaluate({{-2100, 0}, seen(-1300, 0.7, 200, 300, OnLine), seen(-700, 0.66, 300, 150, InGoal)}, 1000, &notes);
     CHECK(notes.size() == 4);
-    CHECK(notes[1].find("on the line, confident, not wholly in the goal") != std::string::npos);
-    CHECK(notes[2].find("wholly in the goal, confident, entered the goal") != std::string::npos);
-    CHECK(notes.back().find("AUTOMATIC GOAL") != std::string::npos);
+    CHECK(notes[1].find("on the line, confident, new position") != std::string::npos);
+    CHECK(notes[2].find("wholly in the goal, confident, new position") != std::string::npos);
+    CHECK(notes.back().find("AUTOMATIC GOAL: a moving ball, seen wholly in the goal") != std::string::npos);
     notes.clear();
-    goalcam::evaluate({{-2100, 0}, seen(-900, 0.7, 200, 240, OnLine), {-600, 0}}, 1000, &notes);
-    CHECK(notes.back().find("referee: the ball was never seen wholly inside the goal zone") != std::string::npos);
+    goalcam::evaluate({{-2100, 0}, seen(-900, 0.7, 300, 300, OnLine), seen(-600, 0.7, 300, 420, Outside)}, 1000, &notes);
+    CHECK(notes.back().find("referee: after the break the ball was only seen on the line or outside") != std::string::npos);
 
-    // Too few runs to judge, even if both saw the ball in the goal.
+    // Too few runs to judge, even if both saw the ball.
     CHECK(judge({seen(-1800, 0.95, 100, 100, Outside), seen(-700, 0.95, 300, 100, InGoal)}).result == "insufficient");
     CHECK(judge({}).result == "insufficient");
 
-    // Window edges: 1.5 s before to 1 s after the beam break (here -2500 to 0 ms from the trigger).
-    e = judge({seen(-2501, 0.99, 100, 100, Outside), {-2500, 0}, {-1200, 0}, {0, 0}, seen(1, 0.99, 400, 100, InGoal)});
+    // Window edges: 1.5 s before to 2.5 s after the beam break (here -2500 to +1500 ms from the trigger).
+    e = judge({seen(-2501, 0.99, 100, 100, Outside), {-2500, 0}, {-1200, 0}, {1500, 0}, seen(1501, 0.99, 400, 100, InGoal)});
     CHECK(e.result == "none" && e.runs == 3);
 
     // Detections long before or after the beam break do not count.
     e = judge({seen(-4200, 0.99, 100, 100, Outside), seen(-3900, 0.99, 300, 100, InGoal), {-1500, 0}, {-1200, 0},
-               {-900, 0}, seen(1500, 0.99, 500, 100, InGoal)});
+               {-900, 0}, seen(1600, 0.99, 500, 100, InGoal)});
     CHECK(e.result == "none" && e.runs == 3 && e.ballRuns == 0);
 
     // A manual review has no beam break (offset 0): the window is around the trigger.
@@ -1067,6 +1074,180 @@ static void testEvaluate()
     CHECK(!goalcam::parseEvidence("EVIDENCE 5:0.5:3:4:", runs));
     CHECK(!goalcam::parseEvidence("EVIDENCE 5:0.5:", runs));
     CHECK(!goalcam::parseEvidence("cam 15 fps", runs));
+}
+
+// Randomised shots through the real evaluate(), modelled on the board: the model
+// runs every 280-360 ms at a random phase, sees a moving ball 85 % of the time at
+// 45-76 % and a still ball never. Goal zone: goal line y = 300 (x 100..540), goal
+// above it. Ball: 40 px box, moving up the image towards the goal. The beam breaks
+// (t = 0) when the ball's front edge reaches the line; the trigger is 1 s later.
+namespace shots {
+
+struct Path {                       // ball centre y over time, piecewise linear
+    std::vector<std::pair<double, double>> points;   // (t ms, y px); still before the first and after the last
+    double y(double t) const
+    {
+        if (t <= points.front().first)
+            return points.front().second;
+        for (size_t i = 1; i < points.size(); ++i)
+            if (t <= points[i].first)
+            {
+                auto [t0, y0] = points[i - 1];
+                auto [t1, y1] = points[i];
+                return y0 + (y1 - y0) * (t - t0) / (t1 - t0);
+            }
+        return points.back().second;
+    }
+    bool moving(double t) const { return t > points.front().first && t < points.back().first; }
+};
+
+static goalcam::Place place(double cx, double cy)
+{
+    auto in = [](double x, double y) { return x > 100 && x < 540 && y > 40 && y < 300; };
+    int n = in(cx - 20, cy - 20) + in(cx + 20, cy - 20) + in(cx - 20, cy + 20) + in(cx + 20, cy + 20);
+    return n == 4 ? goalcam::InGoal : (n > 0 || in(cx, cy)) ? goalcam::OnLine : goalcam::Outside;
+}
+
+// One simulated shot: the decision, and what the camera could have seen.
+struct Shot {
+    bool automatic = false;
+    bool confident = false;     // a confident detection inside the window
+    bool inAfter = false;       // seen wholly in the goal after the break
+    bool otherAfter = false;    // seen on the line or outside after the break
+    bool inBefore = false;      // seen wholly in the goal before the break
+};
+
+// spare: a still ball at (450, 150) that the model does see at 90 %.
+static std::vector<Shot> run(std::mt19937& rng, int trials, const std::function<Path(std::mt19937&)>& make,
+                             bool noBall = false, bool spare = false)
+{
+    std::uniform_real_distribution<double> u(0, 1);
+    std::vector<Shot> shots;
+
+    for (int i = 0; i < trials; ++i)
+    {
+        Path path = make(rng);
+        double period = 280 + 80 * u(rng);
+        std::vector<goalcam::Inference> runs;
+        Shot shot;
+
+        for (double t = -3000 - period * u(rng); t < 2500; t += period)
+        {
+            goalcam::Inference r{int(std::lround(t)) - 1000, 0};
+            if (spare)
+                r = seen(r.dtMs, 0.9, 450, 150, goalcam::InGoal);
+            else if (!noBall && path.moving(t) && u(rng) < 0.85)
+            {
+                double y = path.y(t) + 6 * u(rng) - 3;
+                double x = 320 + 6 * u(rng) - 3;
+                double conf = 0.45 + 0.31 * u(rng);
+                r = seen(r.dtMs, std::floor(conf * 1000) / 1000, int(x), int(y), place(x, y));
+                int ms = r.dtMs + 1000;     // whole ms from the break, as evaluate() sees it
+                if (ms >= -1500)
+                {
+                    shot.confident = shot.confident || r.confidence >= 0.55;
+                    shot.inBefore = shot.inBefore || (r.place == goalcam::InGoal && ms < -150);
+                    shot.inAfter = shot.inAfter || (r.place == goalcam::InGoal && ms > 50);
+                    shot.otherAfter = shot.otherAfter || (r.place == goalcam::Outside && ms > 50) ||
+                                      (r.place == goalcam::OnLine && ms > 500);
+                }
+            }
+            runs.push_back(r);
+        }
+
+        shot.automatic = goalcam::evaluate(runs, 1000).result == "confident";
+        shots.push_back(shot);
+    }
+    return shots;
+}
+
+// Percentage of the shots matching "which" that were automatic goals (-1 if none matched).
+static double automaticPct(const std::vector<Shot>& shots, const std::function<bool(const Shot&)>& which)
+{
+    int n = 0, a = 0;
+    for (const Shot& s : shots)
+        if (which(s))
+        {
+            ++n;
+            a += s.automatic;
+        }
+    return n ? 100.0 * a / n : -1;
+}
+
+}
+
+static void testShotSimulation()
+{
+    using shots::Path;
+    using shots::Shot;
+    std::mt19937 rng(351);
+    auto between = [](std::mt19937& r, double a, double b) { return a + (b - a) * std::uniform_real_distribution<double>(0, 1)(r); };
+    const int n = 3000;
+
+    // A shot or a slow roll into the goal at 0.1-2 px/ms that stops in the net (y 60-200).
+    auto goal = [&](std::mt19937& r) {
+        double v = between(r, 0.1, 2.0), stop = between(r, 60, 200);
+        return Path{{{-1500, 320 + 1500 * v}, {(320 - stop) / v, stop}}};
+    };
+    // The same, then it bounces back out across the line to y 420.
+    auto bounceOut = [&](std::mt19937& r) {
+        double v = between(r, 0.3, 2.0), stop = between(r, 60, 200), back = v * between(r, 0.4, 0.8);
+        double tIn = (320 - stop) / v;
+        return Path{{{-1500, 320 + 1500 * v}, {tIn, stop}, {tIn + (420 - stop) / back, 420}}};
+    };
+    // Touches the line (up to 35 px over: never wholly in), pulled back to y 400-460.
+    auto touch = [&](std::mt19937& r) {
+        double v = between(r, 0.2, 1.0), over = between(r, 3, 35), back = between(r, 0.2, 1.0);
+        double out = between(r, 400, 460), tTurn = over / v;
+        return Path{{{-1500, 320 + 1500 * v}, {tTurn, 320 - over}, {tTurn + (out - 320 + over) / back, out}}};
+    };
+    // Lying in the goal (y 150), then rolled out across the line to y 430.
+    auto leave = [&](std::mt19937& r) {
+        double v = between(r, 0.2, 1.0), tStart = -(280 - 150) / v;
+        return Path{{{tStart, 150}, {(430 - 280) / v, 430}}};
+    };
+
+    std::vector<Shot> g = shots::run(rng, n, goal);
+    std::vector<Shot> b = shots::run(rng, n, bounceOut);
+    std::vector<Shot> t = shots::run(rng, n, touch);
+    std::vector<Shot> l = shots::run(rng, n, leave);
+    std::vector<Shot> h = shots::run(rng, n, goal, true);
+    std::vector<Shot> s = shots::run(rng, n, goal, true, true);
+
+    auto all = [](const Shot&) { return true; };
+    auto confident = [](const Shot& x) { return x.confident; };
+    auto seenIn = [](const Shot& x) { return x.confident && x.inAfter; };
+    auto notSeenAfter = [](const Shot& x) { return x.confident && !x.inAfter && !x.otherAfter; };
+    auto seenComingBack = [](const Shot& x) { return x.otherAfter && !x.inAfter; };
+    auto seenLeaving = [](const Shot& x) { return x.inBefore || x.otherAfter; };
+
+    std::printf("Shot simulation (%d shots each, %% automatic goals):\n", n);
+    std::printf("  goal                %5.1f   camera saw it confidently %5.1f   ...and in the goal %5.1f   ...not after the break %5.1f\n",
+                shots::automaticPct(g, all), shots::automaticPct(g, confident), shots::automaticPct(g, seenIn),
+                shots::automaticPct(g, notSeenAfter));
+    int goalsSeenIn = 0;
+    for (const Shot& x : g)
+        goalsSeenIn += x.inAfter;
+    std::printf("                      (the camera saw the ball wholly in the goal in %.1f %% of goals)\n",
+                100.0 * goalsSeenIn / n);
+    std::printf("  goal, bounces out   %5.1f   camera saw it confidently %5.1f   ...and in the goal %5.1f\n",
+                shots::automaticPct(b, all), shots::automaticPct(b, confident), shots::automaticPct(b, seenIn));
+    std::printf("  touch, pulled back  %5.1f   camera saw it come back %5.1f   camera did not see it after the break %5.1f\n",
+                shots::automaticPct(t, all), shots::automaticPct(t, seenComingBack),
+                shots::automaticPct(t, [](const Shot& x) { return !x.otherAfter && !x.inAfter; }));
+    std::printf("  leaves the goal     %5.1f   camera saw it in the goal or leaving %5.1f\n",
+                shots::automaticPct(l, all), shots::automaticPct(l, seenLeaving));
+    std::printf("  hand                %5.1f\n  hand + spare ball   %5.1f\n",
+                shots::automaticPct(h, all), shots::automaticPct(s, all));
+
+    // Goals the camera saw going in, or saw on the way and not after: all automatic.
+    CHECK(shots::automaticPct(g, seenIn) == 100 && shots::automaticPct(g, notSeenAfter) == 100);
+    CHECK(shots::automaticPct(g, confident) >= 97);
+    CHECK(shots::automaticPct(b, seenIn) == 100);
+    // Seen coming back out, or seen in / leaving the goal: never automatic.
+    CHECK(shots::automaticPct(t, seenComingBack) == 0);
+    CHECK(shots::automaticPct(l, seenLeaving) == 0);
+    CHECK(shots::automaticPct(h, all) == 0 && shots::automaticPct(s, all) == 0);
 }
 
 static void checkBlast(const gpio_mock::Burst& b, int ms)
@@ -2071,6 +2252,7 @@ int main()
     testController();
     testHybrid();
     testEvaluate();
+    testShotSimulation();
     testBuzzerWhistle();
     testBeamCheck();
     testIrThread();

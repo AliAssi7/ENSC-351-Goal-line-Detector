@@ -58,8 +58,8 @@ const AWAIT_REASONS = {
     camera_busy: "IR interruption detected, but the camera was still saving the previous replay.",
     camera_unavailable: "IR interruption detected, but the camera is unavailable.",
     timeout: "IR interruption detected, but the camera did not answer in time.",
-    not_in_goal: "IR interruption detected, but the camera never saw the whole ball inside the goal. It may have touched the line and come back out.",
-    ball_already_in: "IR interruption detected, but a ball was already inside the goal before the beam broke. It may have been leaving the goal.",
+    not_in_goal: "IR interruption detected, but after it the camera saw the ball outside the goal or still on the line, never wholly in. It may have touched the line and come back out.",
+    ball_already_in: "IR interruption detected, but a ball was already wholly inside the goal before the beam broke. It may have been leaving the goal.",
     zone_not_calibrated: "IR interruption detected, but the goal zone is not calibrated, so the camera cannot check that the ball crossed the line.",
     beam_blocked: "An IR beam stayed blocked for over 1 second (a ball held on the line, or a player). Check the replay."
 };
@@ -67,7 +67,7 @@ const AWAIT_REASONS = {
 // The camera supports the decision; it cannot show the whole ball crossed.
 const CAMERA_EVIDENCE = {
     pending: ["checking the footage", null],
-    confident: ["whole ball seen inside the goal", "ok"],
+    confident: ["moving soccer ball confidently detected", "ok"],
     stationary: ["ball detected but not moving", "bad"],
     low: ["ball detected at low confidence", "bad"],
     none: ["no soccer ball detected", "bad"],
@@ -76,7 +76,7 @@ const CAMERA_EVIDENCE = {
     missed: ["no ball reported", "bad"],
     ignored: ["trigger ignored (camera busy)", "bad"],
     unavailable: ["no result", "bad"],
-    outside: ["ball not seen wholly inside the goal", "bad"],
+    outside: ["ball seen coming back out", "bad"],
     inside_before: ["ball already inside the goal", "bad"],
     no_zone: ["goal zone not calibrated", "bad"]
 };

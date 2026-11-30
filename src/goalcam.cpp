@@ -40,13 +40,20 @@ static const double kAutoConfidence = 0.55;
 static const int kMinBallRuns = 1;          // distinct runs with a confident ball
 static const int kMinRuns = 3;              // runs needed in the window to judge at all
 static const int kMinBallMovePx = 40;       // a ball that crossed the line moves; a parked one does not
-static const int kWindowBeforeMs = 1500;    // window around the beam break
-static const int kWindowAfterMs = 1000;
-// The whole ball can only be past the line after it broke the beam. Frame times
-// are taken just after the camera delivers a frame and the beam is polled every
-// 10 ms, so this only allows for small timing differences. A ball seen wholly
-// inside the goal earlier than this was already in the goal (e.g. leaving it).
+// Window around the beam break. The camera is triggered at the IR's 1 s check
+// and keeps 1.5 s of video after that, so it has footage until about 2.5 s
+// after the break; all of it is used, so a ball first seen in the net counts.
+static const int kWindowBeforeMs = 1500;
+static const int kWindowAfterMs = 2500;
+// Timing allowance around the break: frame times are taken just after the
+// camera delivers a frame and the beam is polled every 10 ms, and at the break
+// the ball touches the line, so a few pixels decide its place. Where the ball
+// was within this time of the break is not used: wholly in the goal earlier
+// means it was already in (leaving), later means it went in.
 static const int kEntryToleranceMs = 50;
+// A ball still across the line this long after the break has stopped on it or
+// come back: even a slow roll is wholly over the line well within this time.
+static const int kCrossingMs = 500;
 
 static Config config;
 static Callbacks callbacks;
@@ -234,25 +241,34 @@ static const char* placeName(int place)
     }
 }
 
-// The decision, in order:
+// The decision:
 //   too few runs                                    -> insufficient
 //   no ball at kAutoConfidence                      -> low or none
-//   no goal zone calibrated                         -> no_zone
-//   a ball wholly in the goal before the break      -> inside_before
-//   a confident ball wholly in the goal after the break, at a new position -> confident
-//   ...only at a spot where a ball already was      -> stationary
-//   otherwise (on the line, or outside)             -> outside
-// Only "confident" is an automatic goal; everything else waits for the referee.
+//   a confident ball that was already lying there   -> stationary
+//   otherwise a confident, moving ball. With a calibrated goal zone, where the
+//   ball was seen (at any confidence) then decides:
+//     wholly in the goal before the break           -> inside_before (leaving the goal)
+//     wholly in the goal after the break            -> confident (automatic goal),
+//                                                      even if it then bounces out
+//     after the break outside the goal, or still on
+//     the line kCrossingMs after it, and never wholly
+//     in the goal after it                          -> outside (touched the line
+//                                                      and pulled back)
+//     not seen after the break (e.g. still in the net, the model only sees a
+//     moving ball)                                  -> confident
+//   Without a goal zone a confident, moving ball is enough.
 Evidence evaluate(const std::vector<Inference>& runs, int breakOffsetMs, std::vector<std::string>* notes)
 {
     Evidence e;
     std::set<int> counted;
     bool anyBall = false;
+    bool moved = false;
     bool zoneKnown = false;
-    bool inBefore = false;
-    bool entered = false;           // confident, wholly in the goal after the break, new position
-    bool inAfter = false;           // confident, wholly in the goal after the break
+    bool inBefore = false;          // a ball wholly in the goal before the break
+    bool inAfter = false;           // ... after the break
+    bool outAfter = false;          // a ball on the line or outside the goal after the break
     std::vector<const Inference*> confident;
+    std::vector<const Inference*> sightings;    // every ball with a position, any confidence
     char note[200];
 
     e.measured = true;
@@ -268,86 +284,89 @@ Evidence evaluate(const std::vector<Inference>& runs, int breakOffsetMs, std::ve
         ++e.runs;
         e.best = std::max(e.best, run.confidence);
 
-        bool ball = run.confidence > 0;
-        bool before = t < -kEntryToleranceMs;
-        bool inGoal = ball && run.hasPosition && run.place == InGoal;
+        bool ball = run.confidence > 0 && run.hasPosition;
 
-        if (ball)
+        if (run.confidence > 0)
         {
             e.firstMs = anyBall ? std::min(e.firstMs, t) : t;
             e.lastMs = anyBall ? std::max(e.lastMs, t) : t;
             anyBall = true;
         }
 
-        // Any ball inside the goal before the break, even a weak one, means a
-        // ball was already there.
-        if (inGoal && before)
-            inBefore = true;
+        if (ball)
+            sightings.push_back(&run);
 
-        const char* verdict = !ball ? "no ball" : "below the confidence bar";
+        // Where the ball was, at any confidence the model reports.
+        if (ball && run.place != Unknown)
+        {
+            zoneKnown = true;
+            if (run.place == InGoal && t < -kEntryToleranceMs)
+                inBefore = true;
+            if (run.place == InGoal && t > kEntryToleranceMs)
+                inAfter = true;
+            if ((run.place == Outside && t > kEntryToleranceMs) || (run.place == OnLine && t > kCrossingMs))
+                outAfter = true;
+        }
+
+        const char* verdict = run.confidence <= 0 ? "no ball" : "below the confidence bar";
 
         if (run.confidence >= kAutoConfidence)
         {
             ++e.ballRuns;
             if (run.hasPosition)
                 confident.push_back(&run);
-            if (run.hasPosition && run.place != Unknown)
-                zoneKnown = true;
-
-            if (!inGoal)
-                verdict = "confident, not wholly in the goal";
-            else if (before)
-                verdict = "confident, but in the goal before the beam broke";
-            else if (newPosition(runs, run))
-            {
-                verdict = "confident, entered the goal";
-                entered = true;
-            }
-            else
-                verdict = "confident, but a ball was already at that spot";
-
-            inAfter = inAfter || (inGoal && !before);
+            bool isNew = newPosition(runs, run);
+            moved = moved || isNew;
+            verdict = isNew ? "confident, new position" : "confident, but a ball was already there";
         }
 
         if (notes)
         {
-            if (run.hasPosition)
+            if (run.hasPosition && run.place != Unknown)
                 std::snprintf(note, sizeof(note), "  %+6d ms: %.3f at (%d, %d) %s, %s", t, run.confidence,
                               run.x, run.y, placeName(run.place), verdict);
+            else if (run.hasPosition)
+                std::snprintf(note, sizeof(note), "  %+6d ms: %.3f at (%d, %d), %s", t, run.confidence,
+                              run.x, run.y, verdict);
             else
                 std::snprintf(note, sizeof(note), "  %+6d ms: %.3f, %s", t, run.confidence, verdict);
             notes->push_back(note);
         }
     }
 
-    // Largest distance between two confident detections (shown on the dashboard).
+    // Largest distance between two confident detections; no position, no movement.
     for (const Inference* a : confident)
         for (const Inference* b : confident)
             e.movePx = std::max(e.movePx, int(std::hypot(a->x - b->x, a->y - b->y)));
+    moved = moved || e.movePx >= kMinBallMovePx;
+    // A confident ball 40 px from any other sighting of it in the window has moved
+    // (a ball slowing down in the net is often only seen weakly beforehand).
+    for (const Inference* a : confident)
+        for (const Inference* b : sightings)
+            moved = moved || std::hypot(a->x - b->x, a->y - b->y) >= kMinBallMovePx;
 
     if (e.runs < kMinRuns)
         e.result = "insufficient";
     else if (e.ballRuns < kMinBallRuns)
         e.result = anyBall ? "low" : "none";
-    else if (!zoneKnown)
-        e.result = "no_zone";
-    else if (inBefore)
-        e.result = "inside_before";
-    else if (entered)
-        e.result = "confident";
-    else if (inAfter)
+    else if (!moved)
         e.result = "stationary";
-    else
+    else if (zoneKnown && inBefore)
+        e.result = "inside_before";
+    else if (zoneKnown && outAfter && !inAfter)
         e.result = "outside";
+    else
+        e.result = "confident";
 
     if (notes)
     {
         const char* why =
-            e.result == "confident"     ? "AUTOMATIC GOAL: a confident ball wholly inside the goal zone after the beam broke" :
-            e.result == "outside"       ? "referee: the ball was never seen wholly inside the goal zone (touched the line?)" :
-            e.result == "inside_before" ? "referee: a ball was already inside the goal zone before the beam broke (leaving the goal?)" :
-            e.result == "stationary"    ? "referee: the ball in the goal was at a spot where a ball already was (not moving)" :
-            e.result == "no_zone"       ? "referee: no goal zone calibrated (open goal_cam's /calibrate page)" :
+            e.result == "confident"     ? (inAfter ? "AUTOMATIC GOAL: a moving ball, seen wholly in the goal after the beam broke"
+                                         : zoneKnown ? "AUTOMATIC GOAL: a moving ball, not seen coming back out of the goal"
+                                                     : "AUTOMATIC GOAL: a moving ball (no goal zone calibrated)") :
+            e.result == "outside"       ? "referee: after the break the ball was only seen on the line or outside the goal (touched the line and came back?)" :
+            e.result == "inside_before" ? "referee: a ball was already wholly in the goal before the break (leaving the goal?)" :
+            e.result == "stationary"    ? "referee: the confident ball was already lying at that spot (not moving)" :
             e.result == "insufficient"  ? "referee: too few model runs in the window" :
             e.result == "low"           ? "referee: ball seen, but below the confidence bar" :
                                           "referee: no ball detected";

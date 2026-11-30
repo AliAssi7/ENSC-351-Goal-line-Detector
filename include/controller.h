@@ -13,8 +13,8 @@
 // Hybrid decision policy (sensor fusion, not proof the whole ball crossed):
 //  - IR (beam broken, back on within 1 s) opens an event: Evaluating,
 //    LEDs off, while goal_cam.py checks the camera footage around the break.
-//  - A confident YOLO ball wholly inside the calibrated goal zone after the
-//    beam broke (see goalcam::evaluate): automatic Goal.
+//  - A confident, moving YOLO ball near the break that, with a calibrated goal
+//    zone, was not seen coming back out (see goalcam::evaluate): automatic Goal.
 //  - Anything else (no ball, low confidence, too little footage, camera
 //    unavailable, no answer within 8 s): Awaiting, green and red LEDs flash
 //    together (500 ms on, 500 ms off) until the referee decides. No ball is
