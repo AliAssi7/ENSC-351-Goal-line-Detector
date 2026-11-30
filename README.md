@@ -38,7 +38,7 @@ referee can overturn an automatic goal.
 
 | IR trigger | Camera evidence | Result |
 |---|---|---|
-| Yes | A ball seen at ≥ 75 % confidence from 0.5 s before to 4 s after the beam break (decided the moment it is seen) | **Automatic Goal** |
+| Yes | A ball seen at ≥ 55 % confidence from 0.5 s before to 4 s after the beam break (decided the moment it is seen) | **Automatic Goal** |
 | Yes | No confident ball by 4 s after the break, only a ball that was already lying there, camera unavailable | **Awaiting Decision** |
 | No | Ball seen | Keeps monitoring |
 | Yes, within 10 s after a goal | Anything | **Awaiting Decision** (it may be the same ball rolling back out) |
@@ -54,7 +54,8 @@ second) as it finishes, and the goal is awarded on the first run that sees the b
 camera has up to 4 s after the break to see it, e.g. lying in the net. A ball that was already
 at the same spot (within 40 px) before the beam broke, such as a spare ball, does not count.
 These are starting values, not measured accuracy; they are constants at the top of
-`src/goalcam.cpp`: `kAutoConfidence` (0.75), `kLookBeforeMs` (500), `kLookAfterMs` (4000),
+`src/goalcam.cpp`: `kAutoConfidence` (0.55: real goals scored 60-75 % on the board),
+`kLookBeforeMs` (500), `kLookAfterMs` (4000),
 `kParkedMs` (2000) and `kMinBallMovePx` (40).
 
 | State | Green LED | Red LED | Buzzer |

@@ -36,7 +36,8 @@ namespace goalcam {
 // Automatic-goal thresholds: initial tuning values, not validated accuracy.
 // The model runs about 3 times a second on the board, so a ball rolling past
 // is only in a few runs; the window includes footage from before the trigger.
-static const double kAutoConfidence = 0.75;
+// Real goals scored 60-75 % on the board (the model's own floor is 40 %).
+static const double kAutoConfidence = 0.55;
 static const int kMinBallRuns = 2;          // distinct runs with a confident ball
 static const int kMinRuns = 3;              // runs needed in the window to judge at all
 static const int kMinBallMovePx = 40;       // a ball that crossed the line moves; a parked one does not

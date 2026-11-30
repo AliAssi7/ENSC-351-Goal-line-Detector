@@ -1002,8 +1002,8 @@ static void testEvaluate()
     // One confident run listed twice counts once.
     CHECK(judge({ball(-1800, 0.91, 100, 100), ball(-1800, 0.91, 100, 100), ball(-1500, 0.3, 300, 100),
                  {-1200, 0}}).result == "low");
-    // Just under the 75% threshold.
-    CHECK(judge({ball(-1800, 0.749, 100, 100), ball(-1500, 0.749, 200, 100), ball(-1200, 0.749, 300, 100)})
+    // Just under the 55 % threshold.
+    CHECK(judge({ball(-1800, 0.549, 100, 100), ball(-1500, 0.549, 200, 100), ball(-1200, 0.549, 300, 100)})
               .result == "low");
     CHECK(judge({{-1800, 0}, {-1500, 0}, {-1200, 0}, {-900, 0}}).result == "none");
     // Too few runs to judge, even if both saw a moving ball.
@@ -1064,6 +1064,10 @@ static void testLiveCheck()
     goalcam::Evidence e = liveCheck(runs, B, B + 600);
     CHECK(e.result == "confident" && e.firstMs == 300 && std::abs(e.best - 0.9) < 1e-9);
 
+    // Real goals on the board scored 60-75 %: one run at 62 % is enough.
+    runs.back() = seen(B + 300, 0.62, 320, 240);
+    CHECK(liveCheck(runs, B, B + 600).result == "confident");
+
     // The ball only shows up 3.5 s after the break (e.g. in the net): still a goal, then.
     runs.clear();
     every300(B - 2000, B + 3200, none);
@@ -1086,12 +1090,12 @@ static void testLiveCheck()
     runs.push_back(seen(B + 1000, 0.85, 120, 200));
     CHECK(liveCheck(runs, B, B + 1300).result == "confident");
 
-    // A ball seen only well before the break, after the window, or below 75 %.
+    // A ball seen only well before the break, after the window, or below 55 %.
     runs.clear();
     every300(B - 2000, B + 4600, none);
     runs.push_back(seen(B - 1000, 0.95, 100, 100));
     runs.push_back(seen(B + 4400, 0.95, 300, 100));
-    runs.push_back(seen(B + 1000, 0.74, 200, 100));
+    runs.push_back(seen(B + 1000, 0.54, 200, 100));
     e = liveCheck(runs, B, B + 4700);
     CHECK(e.result == "low" && e.ballRuns == 0);
 
