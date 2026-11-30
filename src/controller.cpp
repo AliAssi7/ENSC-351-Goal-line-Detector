@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <iostream>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -162,6 +163,7 @@ static void startFlash(long long nowMs)
 
 static void await(const std::string& reason, long long nowMs)
 {
+    std::cout << "Event " << currentId << ": Awaiting Decision (" << reason << ")\n";
     current = State::Awaiting;
     awaitingReason = reason;
     startFlash(nowMs);
@@ -193,6 +195,7 @@ static void useEvidence(long long nowMs)
 
     if (r == "confident")
     {
+        std::cout << "Event " << currentId << ": AUTOMATIC GOAL\n";
         autoId = currentId;
         autoSources = sourceList();
         autoAcknowledged = autoCorrected = false;

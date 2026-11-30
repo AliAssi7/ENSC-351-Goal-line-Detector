@@ -936,11 +936,37 @@ static void testEvaluate()
     CHECK(judge({{-1800, 0.95}, {-1500, 0.95}, {-1200, 0}}).result == "stationary");
 
     // One confident run listed twice counts once.
-    CHECK(judge({ball(-1800, 0.91, 100, 100), ball(-1800, 0.91, 100, 100), ball(-1500, 0.3, 300, 100),
-                 {-1200, 0}}).result == "low");
-    // Just under the 75% threshold.
-    CHECK(judge({ball(-1800, 0.749, 100, 100), ball(-1500, 0.749, 200, 100), ball(-1200, 0.749, 300, 100)})
+    e = judge({{-2100, 0}, ball(-1800, 0.91, 100, 100), ball(-1800, 0.91, 100, 100), ball(-1500, 0.3, 300, 100),
+               {-1200, 0}});
+    CHECK(e.result == "confident" && e.ballRuns == 1);
+    // Just under the 55 % bar.
+    CHECK(judge({{-2100, 0}, ball(-1800, 0.549, 100, 100), ball(-1500, 0.549, 200, 100), ball(-1200, 0.549, 300, 100)})
               .result == "low");
+
+    // Real goals on the board: seen moving at 60-75 %, in one run, not once still.
+    CHECK(judge({{-2400, 0}, {-2100, 0}, {-1800, 0}, ball(-1500, 0.62, 300, 240), {-1200, 0}, {-900, 0}})
+              .result == "confident");
+    CHECK(judge({{-2400, 0}, {-2100, 0}, ball(-1800, 0.66, 200, 240), ball(-1500, 0.71, 330, 240), {-1200, 0}})
+              .result == "confident");
+    // A hand: no ball at all.
+    CHECK(judge({{-2400, 0}, {-2100, 0}, {-1800, 0}, {-1500, 0}, {-1200, 0}}).result == "none");
+    // A spare ball lying still for the whole replay, even at 90 %: not a goal.
+    e = judge({ball(-4000, 0.9, 500, 400), ball(-3600, 0.9, 502, 401), ball(-1800, 0.9, 501, 399),
+               ball(-1500, 0.9, 500, 400), ball(-1200, 0.9, 499, 400)});
+    CHECK(e.result == "stationary" && e.movePx < 40);
+    // ...and a weak (below-bar) detection of it earlier still marks that spot as taken.
+    CHECK(judge({ball(-4000, 0.45, 500, 400), {-1800, 0}, ball(-1500, 0.9, 505, 402), {-1200, 0}}).result == "stationary");
+    // The spare ball lying still, and the real ball arriving elsewhere: a goal.
+    CHECK(judge({ball(-4000, 0.9, 500, 400), ball(-1800, 0.9, 500, 400), ball(-1500, 0.65, 150, 240),
+                 ball(-1200, 0.9, 500, 400)}).result == "confident");
+    // A ball sitting still below the bar, then confident at the same spot: still not new.
+    CHECK(judge({ball(-3000, 0.5, 320, 240), ball(-1500, 0.6, 330, 245), {-1200, 0}, {-900, 0}}).result == "stationary");
+
+    // The diagnostic notes give one line per run in the window and the reason.
+    std::vector<std::string> notes;
+    goalcam::evaluate({{-2100, 0}, ball(-1500, 0.52, 300, 240), {-1200, 0}}, 1000, &notes);
+    CHECK(notes.size() == 4 && notes[1].find("below the confidence bar") != std::string::npos);
+    CHECK(notes.back().find("referee: ball seen, but below the confidence bar") != std::string::npos);
     CHECK(judge({{-1800, 0}, {-1500, 0}, {-1200, 0}, {-900, 0}}).result == "none");
     // Too few runs to judge, even if both saw a moving ball.
     CHECK(judge({ball(-1800, 0.95, 100, 100), ball(-1500, 0.95, 300, 100)}).result == "insufficient");

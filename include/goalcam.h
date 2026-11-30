@@ -33,7 +33,8 @@ struct Inference {
 
 // What the camera saw around one event. result is one of:
 //   pending
-//   confident     enough runs, and a moving ball in kMinBallRuns of them at kAutoConfidence
+//   confident     enough runs, and a ball at kAutoConfidence that moved: at a spot
+//                 where no earlier run saw one, or 40 px across confident runs
 //   stationary    a confident ball that does not move (e.g. a spare ball lying in view)
 //   low           ball seen, but not confidently enough
 //   none          enough runs, no ball
@@ -55,7 +56,9 @@ struct Evidence {
 
 // Judges the inference runs inside the window around the beam break.
 // breakOffsetMs: how long before the trigger the beam broke (0 for manual).
-Evidence evaluate(const std::vector<Inference>& runs, int breakOffsetMs);
+// notes, if given, gets one line per run and the reason for the result.
+Evidence evaluate(const std::vector<Inference>& runs, int breakOffsetMs,
+                  std::vector<std::string>* notes = nullptr);
 
 // Parses "EVIDENCE <item> ..." where an item is dtMs:confidence or
 // dtMs:confidence:x:y. Returns false if malformed.

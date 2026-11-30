@@ -32,11 +32,12 @@
 
 namespace goalcam {
 
-// Automatic-goal thresholds: initial tuning values, not validated accuracy.
-// The model runs about 3 times a second on the board, so a ball rolling past
-// is only in a few runs; the window includes footage from before the trigger.
-static const double kAutoConfidence = 0.75;
-static const int kMinBallRuns = 2;          // distinct runs with a confident ball
+// Automatic-goal thresholds: tuning values, not validated accuracy.
+// The model runs about 3 times a second on the board and only detects the
+// ball while it moves; real goals scored 60-75 % (its own floor is 40 %), so
+// one confident run at a new position is enough.
+static const double kAutoConfidence = 0.55;
+static const int kMinBallRuns = 1;          // distinct runs with a confident ball
 static const int kMinRuns = 3;              // runs needed in the window to judge at all
 static const int kMinBallMovePx = 40;       // a ball that crossed the line moves; a parked one does not
 static const int kWindowBeforeMs = 1500;    // window around the beam break
@@ -198,12 +199,33 @@ static void report(const std::string& id, const Evidence& evidence, const std::s
         callbacks.evidence(id, evidence, replay);
 }
 
-Evidence evaluate(const std::vector<Inference>& runs, int breakOffsetMs)
+// A ball detected where no earlier run saw one (within kMinBallMovePx): it has
+// moved there. A ball lying still was already seen at that spot. With no earlier
+// runs at all the camera has nothing to compare with.
+static bool newPosition(const std::vector<Inference>& runs, const Inference& ball)
+{
+    bool earlierRuns = false;
+
+    for (const Inference& r : runs)
+    {
+        if (r.dtMs >= ball.dtMs)
+            continue;
+        earlierRuns = true;
+        if (r.confidence > 0 && r.hasPosition && std::hypot(r.x - ball.x, r.y - ball.y) < kMinBallMovePx)
+            return false;
+    }
+
+    return earlierRuns && ball.hasPosition;
+}
+
+Evidence evaluate(const std::vector<Inference>& runs, int breakOffsetMs, std::vector<std::string>* notes)
 {
     Evidence e;
     std::set<int> counted;
     bool anyBall = false;
+    bool moved = false;
     std::vector<const Inference*> confident;
+    char note[160];
 
     e.measured = true;
 
@@ -225,11 +247,25 @@ Evidence evaluate(const std::vector<Inference>& runs, int breakOffsetMs)
             anyBall = true;
         }
 
+        const char* verdict = run.confidence <= 0 ? "no ball" : "below the confidence bar";
+
         if (run.confidence >= kAutoConfidence)
         {
             ++e.ballRuns;
             if (run.hasPosition)
                 confident.push_back(&run);
+            bool isNew = newPosition(runs, run);
+            moved = moved || isNew;
+            verdict = isNew ? "confident, new position" : "confident, but a ball was already there";
+        }
+
+        if (notes)
+        {
+            if (run.hasPosition)
+                std::snprintf(note, sizeof(note), "  %+6d ms: %.3f at (%d, %d), %s", t, run.confidence, run.x, run.y, verdict);
+            else
+                std::snprintf(note, sizeof(note), "  %+6d ms: %.3f, %s", t, run.confidence, verdict);
+            notes->push_back(note);
         }
     }
 
@@ -237,13 +273,27 @@ Evidence evaluate(const std::vector<Inference>& runs, int breakOffsetMs)
     for (const Inference* a : confident)
         for (const Inference* b : confident)
             e.movePx = std::max(e.movePx, int(std::hypot(a->x - b->x, a->y - b->y)));
+    moved = moved || e.movePx >= kMinBallMovePx;
 
     if (e.runs < kMinRuns)
         e.result = "insufficient";
     else if (e.ballRuns >= kMinBallRuns)
-        e.result = e.movePx >= kMinBallMovePx ? "confident" : "stationary";
+        e.result = moved ? "confident" : "stationary";
     else
         e.result = anyBall ? "low" : "none";
+
+    if (notes)
+    {
+        const char* why =
+            e.result == "confident"    ? "AUTOMATIC GOAL: a ball moving at or above the confidence bar" :
+            e.result == "stationary"   ? "referee: the confident ball was already lying at that spot (not moving)" :
+            e.result == "insufficient" ? "referee: too few model runs in the window" :
+            e.result == "low"          ? "referee: ball seen, but below the confidence bar" :
+                                         "referee: no ball detected";
+        std::snprintf(note, sizeof(note), "  -> %s (best %.3f, bar %.2f, %d of %d runs confident, %d needed, moved %d px)",
+                      why, e.best, kAutoConfidence, e.ballRuns, e.runs, kMinBallRuns, e.movePx);
+        notes->push_back(note);
+    }
 
     return e;
 }
@@ -365,8 +415,16 @@ static void parseLine(const std::string& line)
 
             if (parseEvidence(line, runs))
             {
-                p.details = evaluate(runs, p.breakOffsetMs);
+                std::vector<std::string> notes;
+                p.details = evaluate(runs, p.breakOffsetMs, &notes);
                 p.evidence = p.details.result;
+
+                // Why the camera did or did not confirm this goal.
+                std::cout << "Camera evidence for event " << p.id << " (beam broke " << p.breakOffsetMs
+                          << " ms before the trigger; window " << -kWindowBeforeMs << " to +" << kWindowAfterMs
+                          << " ms from the break):\n";
+                for (const std::string& n : notes)
+                    std::cout << n << "\n";
             }
             else
             {
