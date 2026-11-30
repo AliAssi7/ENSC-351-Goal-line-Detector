@@ -50,6 +50,8 @@ const STATE_LABELS = {
 
 const AWAIT_REASONS = {
     manual: "Review initiated by the referee using Simulate Event.",
+    slow_ball: "An IR beam stayed broken for over 1 s before clearing: a slow ball, or a player stepping away.",
+    after_goal: "IR interruption shortly after a goal: it may be the same ball rolling back out.",
     no_ball: "IR interruption detected, but the camera did not detect a soccer ball.",
     low_confidence: "IR interruption detected, but the camera could not confidently verify a soccer ball.",
     ball_not_moving: "IR interruption detected, but the ball the camera saw was not moving, so it may not be the one at the goal.",
@@ -196,6 +198,17 @@ function setStatus(element, text, status) {
     element.classList.toggle("bad", status === "bad");
 }
 
+// The IR fired again later during this review: the replay may not show that moment.
+function retriggerParts(event) {
+    const times = event.retriggers || [];
+    if (times.length === 0) {
+        return [];
+    }
+    const last = new Date(times[times.length - 1]).toLocaleTimeString();
+    return [[`IR triggered again ${times.length === 1 ? "once" : times.length + " times"} during this review ` +
+        `(last at ${last}): check whether a goal was missed.`, "bad"]];
+}
+
 function confidenceText(c) {
     if (!c) {
         return "";
@@ -244,7 +257,8 @@ function renderReview() {
             [reason, null],
             [pending.manual ? "Manual event." : `Automatic event, triggered by ${sourcesText(pending.sources)}.`, null],
             ...cameraParts(pending),
-            [`Detected at ${new Date(pending.time).toLocaleTimeString()}.`, null]
+            [`Detected at ${new Date(pending.time).toLocaleTimeString()}.`, null],
+            ...retriggerParts(pending)
         ]);
         eventTag.textContent = evaluating ? "Automatic Check" : "Awaiting Decision";
         return;

@@ -18,7 +18,11 @@
 //    unavailable, no answer within 8 s): Awaiting, green and red LEDs flash
 //    together (500 ms on, 500 ms off) until the referee decides. No ball is
 //    never an automatic No Goal.
-//  - Manual reviews (Simulate Event) always wait for the referee.
+//  - Manual reviews (Simulate Event) always wait for the referee, and so do
+//    slow-ball IR events and IR events within 10 s after a goal (it may be
+//    the same ball rolling back out).
+//  - An IR trigger during a No Goal notification opens a new event; one during
+//    a pending review is flagged to the dashboard (RETRIGGER).
 //  - The camera alone never opens an event.
 // Goal: green 3 s and the whistle. No Goal: red 3 s. Then Monitoring.
 // The latest automatic goal keeps its replay and can be corrected once.
@@ -39,7 +43,9 @@ void init(SendText sendText, SendFrame sendFrame, int liveFps);
 // Resends the current state after the server (re)connects.
 void resync();
 
-void detected(Source source, long long triggerMs, long long nowMs);
+// slowBeam: the IR beam stayed broken for over 1 s before clearing; the
+// referee always decides such an event.
+void detected(Source source, long long triggerMs, long long nowMs, bool slowBeam = false);
 
 // Called when an event opens, to start the camera's replay capture.
 // breakOffsetMs: how long ago the beam broke. Returns false if the camera

@@ -464,7 +464,9 @@ int main(int argc, char* argv[])
     if (useIr)
     {
         sensors::start(skipIr,
-            [](long long brokenMs, long long now) { controller::detected(Source::Ir, brokenMs, now); },
+            [](long long brokenMs, long long now, bool slow) {
+                controller::detected(Source::Ir, brokenMs, now, slow);
+            },
             controller::setIrStatus);
     }
 

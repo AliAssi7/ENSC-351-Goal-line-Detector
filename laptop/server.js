@@ -11,7 +11,7 @@ const CAMERA_STATES = ["yolo", "starting", "live", "file", "sim", "offline", "di
 const CAMERA_EVIDENCE = ["pending", "confident", "stationary", "low", "none", "insufficient",
     "seen", "missed", "ignored", "unavailable"];
 // Why an event waits for the referee.
-const AWAIT_REASONS = ["manual", "no_ball", "low_confidence", "ball_not_moving", "insufficient", "unverified",
+const AWAIT_REASONS = ["manual", "slow_ball", "after_goal", "no_ball", "low_confidence", "ball_not_moving", "insufficient", "unverified",
     "camera_busy", "camera_unavailable", "timeout"];
 const CAMERA_REPLAY = ["pending", "ready", "unavailable"];
 const IR_STATES = ["ok", "degraded", "error", "disabled", "offline"];
@@ -161,7 +161,7 @@ function startServer({ httpPort = 3000, boardPort = 4000, host = "127.0.0.1",
         state.pending = {
             id, number: nextNumber++, sources, manual: sources[0] === "manual",
             phase: "evaluating", reason: null, camera: null, cameraReplay: null,
-            confidence: null, time: Date.now()
+            confidence: null, retriggers: [], time: Date.now()
         };
         state.replay = null;
         state.viewing = null;
@@ -194,6 +194,7 @@ function startServer({ httpPort = 3000, boardPort = 4000, host = "127.0.0.1",
             camera: event.camera || null,
             cameraReplay: event.cameraReplay || null,
             confidence: event.confidence || null,
+            retriggers: event.retriggers || [],
             detected: event.time || Date.now(),
             time: Date.now()
         });
@@ -349,6 +350,12 @@ function startServer({ httpPort = 3000, boardPort = 4000, host = "127.0.0.1",
             if (state.pending && state.pending.id === parts[1] && AWAIT_REASONS.includes(parts[2])) {
                 state.pending.phase = "awaiting";
                 state.pending.reason = parts[2];
+                broadcast();
+            }
+        } else if (type === "RETRIGGER" && parts.length === 2) {
+            // The IR fired again during this review: maybe a goal while the referee was busy.
+            if (state.pending && state.pending.id === parts[1] && state.pending.retriggers.length < 50) {
+                state.pending.retriggers.push(Date.now());
                 broadcast();
             }
         } else if (type === "AUTO" && parts.length === 3 && ID_PATTERN.test(parts[1])) {

@@ -696,3 +696,36 @@ test("a pending manual decision survives a board reconnect", async () => {
         server.close();
     }
 });
+
+test("slow-ball and after-goal reviews, and IR triggers during a review", async () => {
+    const { server, dashboard } = await setup();
+    const board = new Board(server.boardPort);
+
+    try {
+        await board.ready;
+        board.send("EVENT 5000-1 ir");
+        board.send("AWAITING 5000-1 slow_ball");
+        let state = await dashboard.state((s) => s.pending && s.pending.phase === "awaiting", "slow ball");
+        assert.strictEqual(state.pending.reason, "slow_ball");
+        assert.deepStrictEqual(state.pending.retriggers, []);
+
+        // The IR fires again later in the review: flagged on the pending event.
+        board.send("RETRIGGER other-id");
+        board.send("RETRIGGER 5000-1");
+        board.send("RETRIGGER 5000-1");
+        state = await dashboard.state((s) => s.pending.retriggers.length === 2, "retriggers");
+        dashboard.emit("decision", { id: "5000-1", result: "NO GOAL" });
+        await board.take("DECISION 5000-1 NO_GOAL");
+        state = await dashboard.state((s) => !s.pending, "decided");
+        assert.strictEqual(state.history[0].retriggers.length, 2);
+
+        board.send("EVENT 5000-2 ir");
+        board.send("AWAITING 5000-2 after_goal");
+        state = await dashboard.state((s) => s.pending && s.pending.reason === "after_goal", "after goal");
+        assert.strictEqual(state.pending.phase, "awaiting");
+    } finally {
+        board.close();
+        dashboard.close();
+        server.close();
+    }
+});

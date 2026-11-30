@@ -903,6 +903,70 @@ static void testHybrid()
     controller::message("DECISION " + id + " NO_GOAL", t + 6000);
     checkLeds(0, 0);
 
+    // Fix: the same ball rolling back out across the beam after a goal is not a
+    // second automatic goal; within 10 s of a goal the referee decides.
+    t += 20000;
+    controller::detected(controller::Source::Ir, t - 1000, t);
+    std::string first = controller::eventId();
+    controller::cameraEvidence(first, confident, "pending", t + 1500);
+    CHECK(sent.last("AUTO") == "AUTO " + first + " ir");
+    controller::tick(t + 4600);                                   // green notification over
+    controller::detected(controller::Source::Ir, t + 5000, t + 6000);
+    std::string rollOut = controller::eventId();
+    CHECK(!rollOut.empty() && rollOut != first);
+    CHECK(sent.last("AWAITING") == "AWAITING " + rollOut + " after_goal");
+    controller::cameraEvidence(rollOut, confident, "pending", t + 7500);
+    CHECK(controller::state() == State::Awaiting && sent.count("AUTO " + rollOut) == 0);
+    checkLeds(1, 1);
+    controller::message("DECISION " + rollOut + " NO_GOAL", t + 8000);
+    controller::tick(t + 11000);
+    // More than 10 s after the goal, automatic again.
+    controller::detected(controller::Source::Ir, t + 11000, t + 12000);
+    CHECK(controller::state() == State::Evaluating);
+    controller::cameraEvidence(controller::eventId(), confident, "pending", t + 13500);
+    CHECK(controller::state() == State::Goal);
+    int autoGoals = sent.count("AUTO");
+
+    // Fix: a real goal right after the referee rejects a false trigger is not lost.
+    t += 40000;
+    controller::tick(t - 1000);
+    controller::detected(controller::Source::Ir, t - 1000, t);
+    std::string hand = controller::eventId();
+    controller::cameraEvidence(hand, evidenceOf("none"), "pending", t + 1500);
+    controller::message("DECISION " + hand + " NO_GOAL", t + 2000);
+    CHECK(controller::state() == State::NoGoal);
+    controller::detected(controller::Source::Ir, t + 2500, t + 3500);    // red LED still on
+    std::string real = controller::eventId();
+    CHECK(!real.empty() && real != hand && controller::state() == State::Evaluating);
+    checkLeds(0, 0);
+    controller::cameraEvidence(real, confident, "pending", t + 5000);
+    CHECK(controller::state() == State::Goal && sent.count("AUTO") == autoGoals + 1);
+    controller::tick(t + 8100);
+
+    // Fix: an IR trigger during a long review is flagged; one soon after is the same crossing.
+    t += 40000;
+    controller::detected(controller::Source::Ir, t - 1000, t);
+    std::string review = controller::eventId();
+    controller::cameraEvidence(review, evidenceOf("low"), "pending", t + 1500);
+    controller::detected(controller::Source::Ir, t + 2000, t + 3000);
+    CHECK(sent.count("RETRIGGER") == 0);
+    controller::detected(controller::Source::Ir, t + 14000, t + 15000);
+    CHECK(sent.last("RETRIGGER") == "RETRIGGER " + review && controller::eventId() == review);
+    controller::message("DECISION " + review + " NO_GOAL", t + 20000);
+    controller::tick(t + 23100);
+
+    // Fix: a slow ball (beam broken over 1 s) always goes to the referee.
+    t += 40000;
+    controller::detected(controller::Source::Ir, t - 1500, t, true);
+    std::string slowBall = controller::eventId();
+    CHECK(sent.last("AWAITING") == "AWAITING " + slowBall + " slow_ball");
+    controller::cameraEvidence(slowBall, confident, "pending", t + 1500);
+    CHECK(controller::state() == State::Awaiting && sent.count("AUTO " + slowBall) == 0);
+    controller::message("DECISION " + slowBall + " GOAL", t + 3000);
+    checkLeds(1, 0);
+    controller::tick(t + 6100);
+    blasts();
+
     controller::setCaptureHook(nullptr);
     buzzer::cleanup();
     leds::cleanup();
@@ -1113,71 +1177,89 @@ static void testLeds()
 
 // --- IR sensors and pins -----------------------------------------------------
 
-static void testBeamCheck()
+// A beam blocked during [from, to) ms.
+struct Block {
+    int beam;
+    int from;
+    int to;
+};
+
+struct BeamGoal {
+    int atMs;
+    int brokenMs;
+    bool slow;
+};
+
+// Steps the real BeamCheck every 10 ms, as the IR thread does.
+static std::vector<BeamGoal> beamRun(const std::vector<Block>& blocks, int endMs, int startMs = 0)
 {
     sensors::BeamCheck check;
-    int clear[3] = {1, 1, 1};
-    int beam2[3] = {1, 0, 1};
+    std::vector<BeamGoal> goals;
+    for (int t = startMs; t <= endMs; t += 10)
+    {
+        int levels[3] = {1, 1, 1};
+        for (const Block& b : blocks)
+            if (t >= b.from && t < b.to)
+                levels[b.beam] = 0;
+        if (check.update(levels, t) >= 0)
+            goals.push_back({t, int(check.brokenAt()), check.slow()});
+    }
+    return goals;
+}
 
-    CHECK(check.update(clear, 0) == -1);
+static void testBeamCheck()
+{
+    std::vector<BeamGoal> g;
 
-    // Broken, then clear 1 s later: a goal on that beam.
-    CHECK(check.update(beam2, 100) == -1);
-    CHECK(check.update(clear, 600) == -1);
-    CHECK(check.update(clear, 1099) == -1);
-    CHECK(check.update(clear, 1100) == 1);
-    CHECK(check.brokenAt() == 100);
-    CHECK(check.update(clear, 1200) == -1);
+    // Broken, then back on: a goal at the 1 s check, dated from the break.
+    g = beamRun({{1, 100, 250}}, 3000);
+    CHECK(g.size() == 1 && g[0].atMs == 1100 && g[0].brokenMs == 100 && !g[0].slow);
 
-    // Still blocked after 1 s: no goal until it clears and breaks again.
-    CHECK(check.update(beam2, 2000) == -1);
-    CHECK(check.update(beam2, 3000) == -1);
-    CHECK(check.update(clear, 3010) == -1);
-    CHECK(check.update(clear, 3100) == -1);
-    CHECK(check.update(beam2, 3200) == -1);
-    CHECK(check.update(clear, 4200) == 1);
+    // In, then bounces back onto the beam and stays: one goal, the resting ball is not another.
+    g = beamRun({{1, 0, 150}, {1, 300, 20000}}, 9000);
+    CHECK(g.size() == 1 && g[0].atMs == 1000 && !g[0].slow);
+    // Back on for only 30 ms still counts; 20 ms is sensor flicker.
+    g = beamRun({{1, 0, 150}, {1, 180, 20000}}, 9000);
+    CHECK(g.size() == 1 && g[0].atMs == 1000);
+    g = beamRun({{1, 0, 500}, {1, 520, 9000}}, 9000);
+    CHECK(g.empty());
 
-    // The ball goes in (beam back on), then bounces back and rests on the beam:
-    // still a goal, reported at the 1 s check, and the resting ball is not a new event.
-    CHECK(check.update(clear, 4300) == -1);
-    CHECK(check.update(beam2, 4400) == -1);           // broken
-    CHECK(check.update(clear, 4600) == -1);           // ball past the beam
-    CHECK(check.update(clear, 4660) == -1);           // back on for 60 ms
-    CHECK(check.update(beam2, 4700) == -1);           // bounces back onto it
-    CHECK(check.update(beam2, 5399) == -1);
-    CHECK(check.update(beam2, 5400) == 1);
-    CHECK(check.brokenAt() == 4400);
-    for (int t = 5410; t < 7000; t += 10)
-        CHECK(check.update(beam2, t) == -1);
-    CHECK(check.update(clear, 7000) == -1);           // ball picked up: re-armed
-    CHECK(check.update(beam2, 7100) == -1);
-    CHECK(check.update(clear, 8100) == 1);
+    // A ball on the line or a player for 3 s or more: no goal.
+    CHECK(beamRun({{1, 0, 3000}}, 6000).empty());
+    CHECK(beamRun({{0, 0, 4000}, {1, 0, 4000}}, 8000).empty());
 
-    // A flicker shorter than 50 ms is not the ball getting past.
-    CHECK(check.update(clear, 8200) == -1);
-    CHECK(check.update(beam2, 8300) == -1);
-    CHECK(check.update(clear, 8500) == -1);
-    CHECK(check.update(clear, 8530) == -1);           // on for only 30 ms
-    CHECK(check.update(beam2, 8540) == -1);
-    CHECK(check.update(beam2, 9300) == -1);           // still broken at the 1 s check
-    CHECK(check.update(clear, 9400) == -1);           // waits for it to clear: no goal
-    CHECK(check.update(clear, 9500) == -1);
+    // Slow ball: broken for 1.2 s or 2 s, then clear: reported as slow (referee decides).
+    g = beamRun({{1, 0, 1200}}, 4000);
+    CHECK(g.size() == 1 && g[0].slow && g[0].atMs == 1200 && g[0].brokenMs == 0);
+    g = beamRun({{1, 0, 2000}}, 4000);
+    CHECK(g.size() == 1 && g[0].slow);
+    g = beamRun({{1, 0, 900}}, 3000);
+    CHECK(g.size() == 1 && !g[0].slow);
+
+    // One ball across all three beams: one goal.
+    g = beamRun({{0, 0, 150}, {1, 50, 200}, {2, 100, 250}}, 3000);
+    CHECK(g.size() == 1 && g[0].brokenMs == 0);
+
+    // A keeper's leg on one beam does not hide the ball crossing another.
+    g = beamRun({{0, 0, 3000}, {2, 1500, 1650}}, 6000);
+    CHECK(g.size() == 1 && g[0].brokenMs == 1500 && g[0].atMs == 2500 && !g[0].slow);
+    g = beamRun({{0, 0, 8000}, {2, 3000, 3150}}, 10000);
+    CHECK(g.size() == 1 && g[0].brokenMs == 3000);
 
     // A beam blocked for over 5 s is ignored until it clears; the others still work.
-    int stuck[3] = {0, 1, 1};
-    int stuckAnd3[3] = {0, 1, 0};
-    CHECK(check.update(stuck, 10000) == -1);
-    CHECK(check.update(stuck, 11000) == -1);
-    CHECK(check.update(stuck, 15001) == -1);
-    CHECK(check.stuck(0));
-    CHECK(check.update(stuckAnd3, 15100) == -1);
-    CHECK(check.update(stuck, 16100) == 2);
-    CHECK(check.update(clear, 16200) == -1);
-    CHECK(!check.stuck(0));
+    g = beamRun({{0, 0, 30000}, {1, 7000, 7150}}, 10000);
+    CHECK(g.size() == 1 && g[0].brokenMs == 7000);
+    g = beamRun({{0, 0, 6000}, {0, 7000, 7150}}, 9000);       // and is back in use once clear
+    CHECK(g.size() == 1 && g[0].brokenMs == 7000);
+
+    // Separate crossings more than 1 s apart are separate reports (the controller decides).
+    g = beamRun({{1, 0, 150}, {1, 3000, 3150}}, 5000);
+    CHECK(g.size() == 2 && g[1].brokenMs == 3000);
 
     // Unavailable beams never trigger.
+    sensors::BeamCheck check;
     int missing[3] = {-1, -1, 1};
-    for (int t = 17000; t < 20000; t += 100)
+    for (int t = 0; t < 3000; t += 10)
         CHECK(check.update(missing, t) == -1);
 }
 
@@ -1186,7 +1268,7 @@ static void testIrThread()
     std::mutex m;
     std::vector<std::string> statuses;
     std::atomic<int> goals{0};
-    auto onGoal = [&](long long broken, long long now) { CHECK(now - broken >= 1000); ++goals; };
+    auto onGoal = [&](long long broken, long long now, bool) { CHECK(now - broken >= 1000); ++goals; };
     auto onStatus = [&](const std::string& s) { std::lock_guard<std::mutex> l(m); statuses.push_back(s); };
     auto last = [&] { std::lock_guard<std::mutex> l(m); return statuses.empty() ? "" : statuses.back(); };
 

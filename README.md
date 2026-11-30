@@ -21,9 +21,13 @@ referee can overturn an automatic goal.
 ```
 
 1. A broken IR beam that comes back on within 1 s opens an event (**Evaluating Evidence**),
-   even if the ball then bounces back onto the beam. A beam that stays broken for the whole
-   second (a ball on the line, a player standing there) is not a goal. "Back on" means for at
-   least 50 ms (`kClearMs` in `src/sensors.cpp`), so sensor flicker does not count.
+   even if the ball then bounces back onto the beam. "Back on" means for at least 30 ms
+   (`kClearMs` in `src/sensors.cpp`), so sensor flicker does not count. Each beam is watched
+   on its own, so a keeper's leg on one beam cannot hide the ball crossing another; breaks
+   within 1 s of each other on different beams are one ball.
+   - A beam that stays broken for over 3 s (a ball stopped on the line, a player) is not a goal.
+   - A beam broken for 1 to 3 s before clearing (a slow ball, or a player stepping away)
+     opens an event that always goes to the referee.
 2. `true_goal` sends `goal` to goal_cam.py over UDP; goal_cam.py saves a replay clip
    and reports what the model saw around the trigger.
 3. The decision follows the table below. In **Awaiting Decision** the green and red LEDs
@@ -37,7 +41,13 @@ referee can overturn an automatic goal.
 | Yes | A moving ball at ≥ 75 % confidence in ≥ 2 model runs near the beam break | **Automatic Goal** |
 | Yes | No ball, low confidence, ball not moving, too little footage, camera busy/unavailable, no answer in 8 s | **Awaiting Decision** |
 | No | Ball seen | Keeps monitoring |
+| Yes, within 10 s after a goal | Anything | **Awaiting Decision** (it may be the same ball rolling back out) |
 | Simulate Event | Anything | **Awaiting Decision** (never automatic) |
+
+Only one event is reviewed at a time. An IR trigger during the red No Goal light opens a
+new event at once (play goes on). A trigger while the referee is still reviewing another
+event cannot open a second one, so it is flagged on the dashboard ("IR triggered again
+during this review") and printed on the board.
 
 A missing ball is never an automatic No Goal. The thresholds are starting values,
 not measured accuracy; they are constants at the top of `src/goalcam.cpp`:
