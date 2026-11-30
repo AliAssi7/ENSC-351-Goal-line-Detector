@@ -21,13 +21,9 @@ referee can overturn an automatic goal.
 ```
 
 1. A broken IR beam that comes back on within 1 s opens an event (**Evaluating Evidence**),
-   even if the ball then bounces back onto the beam. "Back on" means for at least 30 ms
-   (`kClearMs` in `src/sensors.cpp`), so sensor flicker does not count. Each beam is watched
-   on its own, so a keeper's leg on one beam cannot hide the ball crossing another; breaks
-   within 1 s of each other on different beams are one ball.
-   - A beam that stays broken for over 3 s (a ball stopped on the line, a player) is not a goal.
-   - A beam broken for 1 to 3 s before clearing (a slow ball, or a player stepping away)
-     opens an event that always goes to the referee.
+   even if the ball then bounces back onto the beam. A beam that stays broken for the whole
+   second (a ball on the line, a player standing there) is not a goal. "Back on" means for at
+   least 50 ms (`kClearMs` in `src/sensors.cpp`), so sensor flicker does not count.
 2. `true_goal` sends `goal` to goal_cam.py over UDP; goal_cam.py saves a replay clip
    and reports what the model saw around the trigger.
 3. The decision follows the table below. In **Awaiting Decision** the green and red LEDs
@@ -38,25 +34,16 @@ referee can overturn an automatic goal.
 
 | IR trigger | Camera evidence | Result |
 |---|---|---|
-| Yes | A ball seen at ≥ 55 % confidence from 0.5 s before to 4 s after the beam break (decided the moment it is seen) | **Automatic Goal** |
-| Yes | No confident ball by 4 s after the break, only a ball that was already lying there, camera unavailable | **Awaiting Decision** |
+| Yes | A moving ball at ≥ 75 % confidence in ≥ 2 model runs near the beam break | **Automatic Goal** |
+| Yes | No ball, low confidence, ball not moving, too little footage, camera busy/unavailable, no answer in 8 s | **Awaiting Decision** |
 | No | Ball seen | Keeps monitoring |
-| Yes, within 10 s after a goal | Anything | **Awaiting Decision** (it may be the same ball rolling back out) |
 | Simulate Event | Anything | **Awaiting Decision** (never automatic) |
 
-Only one event is reviewed at a time. An IR trigger during the red No Goal light opens a
-new event at once (play goes on). A trigger while the referee is still reviewing another
-event cannot open a second one, so it is flagged on the dashboard ("IR triggered again
-during this review") and printed on the board.
-
-A missing ball is never an automatic No Goal. goal_cam.py reports every model run (about 3 a
-second) as it finishes, and the goal is awarded on the first run that sees the ball, so the
-camera has up to 4 s after the break to see it, e.g. lying in the net. A ball that was already
-at the same spot (within 40 px) before the beam broke, such as a spare ball, does not count.
-These are starting values, not measured accuracy; they are constants at the top of
-`src/goalcam.cpp`: `kAutoConfidence` (0.55: real goals scored 60-75 % on the board),
-`kLookBeforeMs` (500), `kLookAfterMs` (4000),
-`kParkedMs` (2000) and `kMinBallMovePx` (40).
+A missing ball is never an automatic No Goal. The thresholds are starting values,
+not measured accuracy; they are constants at the top of `src/goalcam.cpp`:
+`kAutoConfidence` (0.75), `kMinBallRuns` (2), `kMinRuns` (3 model runs in the window),
+`kMinBallMovePx` (40: a ball lying still elsewhere in view is not the one that broke
+the beam), and the window from 1.5 s before to 1 s after the beam break.
 
 | State | Green LED | Red LED | Buzzer |
 |---|---|---|---|
@@ -179,31 +166,31 @@ starts it. Pulling the repository does **not** update `/root/ball`; after a pull
 
 ```bash
 cd /root/ENSC-351-Goal-line-Detector
-sha256sum /root/ball/goal_cam.py      # must be one of the versions camera/goal_cam.py came from:
-                                      # eb54ab3fbf622ee51c88c2460ffcebe9873b06183fea97027987ecd69b2b6657 (original)
-                                      # 189f2a4bbd42c75b1d3f67994aa96cf98e3482849bec70472afd31c32af04adc (previous)
+sha256sum /root/ball/goal_cam.py      # the version camera/goal_cam.py was built from:
+                                      # eb54ab3fbf622ee51c88c2460ffcebe9873b06183fea97027987ecd69b2b6657
 cp -n /root/ball/goal_cam.py /root/ball/goal_cam.py.bak     # keeps an existing backup
 cp camera/goal_cam.py /root/ball/goal_cam.py
-sha256sum /root/ball/goal_cam.py      # now ddc773edba49aa09ecfe49c961e5f1edb74fda5d199c50a14e558a4af733b143
+sha256sum /root/ball/goal_cam.py      # now 189f2a4bbd42c75b1d3f67994aa96cf98e3482849bec70472afd31c32af04adc
 ```
 
-If the first checksum is neither, the board's goal_cam.py has changed since: do not
-copy; merge the changes into it by hand (`diff` against `camera/goal_cam.py`).
+If the first checksum is different, the board's goal_cam.py has changed since: do not
+copy; merge the EVIDENCE changes into it by hand (`diff` against `camera/goal_cam.py`).
 To undo: `cp /root/ball/goal_cam.py.bak /root/ball/goal_cam.py`.
 
-When `true_goal` runs it, every finished model run is printed straight away (not shown on
-the board's console):
+For each `true_goal` trigger it prints, before its `camera saw the ball: YES/NO` line,
+one item per finished model run in the replay window (4 s before to 1.5 s after the
+trigger), oldest first:
 
 ```
-RUN 1764400000123 0.912 320 241      # frame time (ms since 1970), best ball score, ball centre
-RUN 1764400000456 0.000              # a run that found no ball
+EVIDENCE -2462:0.000 -2180:0.903:224:240 -1843:0.911:256:240 ... 18:0.000
 ```
 
-`true_goal` compares the frame times with the moment the beam broke, so the IR check's 1 s
-delay is accounted for, and decides as soon as a run qualifies. For each trigger it also
-still prints an `EVIDENCE` line and `camera saw the ball: YES/NO`, which only an older
-`true_goal` uses. With an older goal_cam.py (no RUN lines) the decision falls back to that
-EVIDENCE line, or to "unverified" if it has none.
+`ms:score` is a run that found no ball; `ms:score:x:y` gives the best ball's score and
+centre. `ms` is from the moment goal_cam.py received the trigger. `true_goal` knows how
+long before that the beam broke (about 1 s, the IR check) and judges only the runs from
+1.5 s before to 1 s after the break. Without this line (an older goal_cam.py) every IR
+event goes to the referee as "unverified". The web page's own test button never prints
+evidence.
 
 ## Automated tests
 
@@ -234,21 +221,20 @@ npm test
 | `Camera not delivering frames` | Check the webcam (`ls /dev/video*`) and that nothing else uses it: `fuser -v /dev/video*`, `pgrep -af goal_cam.py`. |
 | `UDP port 5005 is in use` | A goal_cam.py started by hand is still running: `pkill -f goal_cam.py`. |
 | IR status Degraded | One sensor is missing or blocked for over 5 s; the board terminal names it. Fix it or use `--skip-ir`. |
-| Every IR event says "unverified", or goals are not automatic | `/root/ball/goal_cam.py` is an older copy: copy `camera/goal_cam.py` (see above). |
+| Every IR event says "unverified" | `/root/ball/goal_cam.py` is an older copy without the EVIDENCE line: copy `camera/goal_cam.py` (see above). |
 | An LED never lights | Run `--test-leds`; check the LED, its resistor and polarity (green GPIO5 / pin 29, red GPIO26 / pin 37). |
 | Encoder direction reversed | Swap `kEncoderA` and `kEncoderB` in `include/pins.h` and rebuild. |
 | `GPIO line GPIOxx not found` | Run `gpioinfo` and check the line names; `include/pins.h` also accepts `"gpiochipN:line"`. |
 
 ## Known limitations
 
-- An automatic goal means the IR beam broke and the model saw a soccer ball within 4 s
-  (one that was not already lying at that spot). There is no calibrated goal-line region
-  in the camera image, so it does not show that the whole ball crossed the line, or that
-  the ball seen is the one that broke the beam: any other ball coming into view in those
-  4 s also counts. The referee can correct it. The thresholds have not been validated
-  against real play.
-- The model runs about 3 times a second on the board. One run that sees the ball is
-  enough, so a fast ball only needs to be in view for about 0.3 s.
+- An automatic goal means the IR beam broke and the model saw a moving soccer ball
+  around that moment. There is no calibrated goal-line region in the camera image, so
+  it does not show that the whole ball crossed the line, or that the ball seen is the
+  one that broke the beam (only that it was moving); the referee can correct it.
+  The thresholds have not been validated against real play.
+- The model runs about 3 times a second on the board, so a fast ball may appear in
+  too few runs and go to the referee instead.
 - goal_cam.py ignores triggers within 3 s of the previous one; such an event has no replay.
 - An IR receiver that is disconnected reads as "clear" (pull-up), so it cannot be
   detected automatically; use `--test-` commands and the board log when setting up.

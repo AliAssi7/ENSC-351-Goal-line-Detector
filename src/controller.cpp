@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
-#include <iostream>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -21,9 +20,6 @@ static const long long kFlashMs = 500;
 static const long long kEvidenceTimeoutMs = 8000;
 // Another source within this time joins the same event.
 static const long long kCorroborationMs = 5000;
-// An IR event this soon after a goal may be the same ball (rolling back out):
-// the referee decides instead of an automatic goal.
-static const long long kAfterGoalMs = 10000;
 static const long long kStatusIntervalMs = 1000;
 
 static std::mutex mutex;
@@ -53,7 +49,6 @@ static bool autoCorrected = false;
 static bool viewing = false;
 
 static long long notifyUntil = 0;
-static long long lastGoalMs = -1000000;
 static leds::Color ledColor = leds::Color::Off;
 static long long ledOffAt = 0;
 static bool flashing = false;
@@ -177,7 +172,6 @@ static void goal(long long nowMs)
 {
     current = State::Goal;
     currentId.clear();
-    lastGoalMs = nowMs;
     notifyUntil = nowMs + kNotifyMs;
     showLeds(leds::Color::Green, nowMs);
     buzzer::whistle();
@@ -221,7 +215,7 @@ static void useEvidence(long long nowMs)
         await("camera_unavailable", nowMs);
 }
 
-static void startEvent(Source source, long long triggerMs, long long nowMs, bool slowBeam = false)
+static void startEvent(Source source, long long triggerMs, long long nowMs)
 {
     currentId = session + "-" + std::to_string(++eventCount);
     sources = {source};
@@ -254,10 +248,6 @@ static void startEvent(Source source, long long triggerMs, long long nowMs, bool
 
     if (manualEvent)
         await("manual", nowMs);
-    else if (slowBeam)
-        await("slow_ball", nowMs);
-    else if (nowMs - lastGoalMs < kAfterGoalMs)
-        await("after_goal", nowMs);
     else if (!cameraOk)
         await("camera_unavailable", nowMs);
     else
@@ -281,7 +271,6 @@ void init(SendText text, SendFrame frame, int liveFps)
     current = State::Monitoring;
     currentId.clear();
     autoId.clear();
-    lastGoalMs = -1000000;
     viewing = false;
     replay::clear();
     showLeds(leds::Color::Off, 0);
@@ -310,35 +299,20 @@ void resync()
         send("AUTO " + autoId + " " + autoSources);
 }
 
-void detected(Source source, long long triggerMs, long long nowMs, bool slowBeam)
+void detected(Source source, long long triggerMs, long long nowMs)
 {
     std::lock_guard<std::mutex> lock(mutex);
 
     // The camera alone never opens an event; it can only support one.
-    // Play goes on after a No Goal, so a new IR event may start during its red LED.
-    if ((current == State::Monitoring || current == State::NoGoal) && source != Source::Camera)
+    if (current == State::Monitoring && source != Source::Camera)
     {
-        startEvent(source, triggerMs, nowMs, slowBeam);
+        startEvent(source, triggerMs, nowMs);
     }
-    else if (reviewing() && nowMs - eventStartMs <= kCorroborationMs)
+    else if (reviewing() && nowMs - eventStartMs <= kCorroborationMs &&
+             std::find(sources.begin(), sources.end(), source) == sources.end())
     {
-        if (std::find(sources.begin(), sources.end(), source) == sources.end())
-        {
-            sources.push_back(source);
-            sendEvent();
-        }
-    }
-    else if (reviewing() && source == Source::Ir)
-    {
-        // Too late to be the same crossing: possibly a goal the referee should
-        // know about, since only one event is reviewed at a time.
-        std::cout << "IR triggered again during the review of event " << currentId
-                  << ": flagged on the dashboard\n";
-        send("RETRIGGER " + currentId);
-    }
-    else if (current == State::Goal && source == Source::Ir)
-    {
-        std::cout << "IR triggered during the goal notification: same ball, ignored\n";
+        sources.push_back(source);
+        sendEvent();
     }
 }
 

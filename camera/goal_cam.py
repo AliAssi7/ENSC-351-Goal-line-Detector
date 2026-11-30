@@ -16,10 +16,9 @@
 # the page also has a Save photo button and an auto-save switch. photos go into the photos folder,
 # they are clean pictures (no boxes) so you can use them to train a better model
 #
-# when true_goal runs it (output not a terminal), every finished model run is printed straight
-# away as a RUN line, so true_goal can award a goal the moment the ball is seen. for a udp
-# trigger it also prints an EVIDENCE line (before the YES/NO line), used by older true_goal
-# versions. see run_line() and evidence_line() below.
+# for a udp trigger it also prints an EVIDENCE line (before the YES/NO line) listing every model
+# run in the replay window, so true_goal can decide whether the goal is certain enough to award
+# automatically. see evidence_line() below.
 
 import sys
 import math
@@ -51,7 +50,6 @@ SAVE_DIR = "replays"
 PHOTO_DIR = "photos"         # photos from the Save photo button and auto-save go here
 AUTO_PHOTO_EVERY = 1.0       # seconds between photos when auto-save is on
 CONF = db.CONF        # min score for a ball (0.4 unless you changed it in detect_ball.py)
-STREAM_RUNS = not sys.stdout.isatty()   # true_goal reads every run as it finishes
 
 cam = None
 det = None
@@ -158,9 +156,6 @@ class Detector:
                     self.runs_log.append((t, score, x + w // 2, y + h // 2))
                 else:
                     self.runs_log.append((t, 0.0, None, None))
-                run = self.runs_log[-1]
-            if STREAM_RUNS:
-                print(run_line(*run), flush=True)
 
 
 class Replay:
@@ -223,14 +218,6 @@ class Replay:
         clip["start"] = time.time()
         self.clip = clip          # the web page starts playing it right away
         threading.Thread(target=save_clip, args=(clip,), daemon=True).start()
-
-
-def run_line(t, score, x, y):
-    # "RUN <frame time, ms since 1970> <best ball score>" plus the ball's centre if there is one
-    score = math.floor(score * 1000) / 1000      # never round up past a threshold
-    if x is None or score <= 0:
-        return "RUN %d %.3f" % (int(t * 1000), score)
-    return "RUN %d %.3f %d %d" % (int(t * 1000), score, x, y)
 
 
 def evidence_line(runs, t0):
