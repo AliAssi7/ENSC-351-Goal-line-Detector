@@ -11,7 +11,7 @@
 #include <vector>
 
 // Hybrid decision policy (sensor fusion, not proof the whole ball crossed):
-//  - IR (beam broken, clear again 1 s later) opens an event: Evaluating,
+//  - IR (beam broken, back on within 1 s) opens an event: Evaluating,
 //    LEDs off, while goal_cam.py checks the camera footage around the break.
 //  - Confident, event-correlated YOLO evidence: automatic Goal.
 //  - Anything else (no ball, low confidence, too little footage, camera

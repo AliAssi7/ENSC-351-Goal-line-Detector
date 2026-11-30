@@ -11,6 +11,7 @@
 namespace sensors {
 
 static const long long kConfirmMs = 1000;
+static const long long kClearMs = 50;     // back on this long counts (filters sensor flicker)
 static const long long kStuckMs = 5000;
 static const int kPollMs = 10;
 
@@ -33,6 +34,8 @@ int BeamCheck::update(const int* levels, long long nowMs)
             {
                 beam = i;
                 brokenMs = nowMs;
+                clearSince = -1;
+                cameBack = false;
                 step = Step::Waiting;
                 std::cout << "IR " << pins::kIrBeams[i] << " beam broken, checking again in 1 s\n";
                 break;
@@ -41,9 +44,21 @@ int BeamCheck::update(const int* levels, long long nowMs)
         return -1;
     }
 
-    // The triggered beam is not sampled again until the 1 s check.
+    // Only the triggered beam is watched until the 1 s check.
     if (step == Step::Waiting)
     {
+        if (levels[beam] == 1)
+        {
+            if (clearSince < 0)
+                clearSince = nowMs;
+            if (nowMs - clearSince >= kClearMs)
+                cameBack = true;
+        }
+        else
+        {
+            clearSince = -1;
+        }
+
         if (nowMs - brokenMs < kConfirmMs)
             return -1;
 
@@ -54,10 +69,20 @@ int BeamCheck::update(const int* levels, long long nowMs)
             return beam;
         }
 
+        // The ball got past the beam, then bounced back onto it: still a goal.
+        // Wait for the beam to clear so the resting ball is not a new event.
+        if (cameBack)
+        {
+            step = Step::Blocked;
+            std::cout << "IR " << pins::kIrBeams[beam] << ": possible GOAL (beam came back on, "
+                      << "then the ball bounced back onto it)\n";
+            return beam;
+        }
+
         if (levels[beam] == 0)
         {
             step = Step::Blocked;
-            std::cout << "IR " << pins::kIrBeams[beam] << " still blocked after 1 s: no goal\n";
+            std::cout << "IR " << pins::kIrBeams[beam] << " stayed blocked for 1 s: no goal\n";
         }
         else
         {

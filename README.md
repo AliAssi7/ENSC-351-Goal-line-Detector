@@ -20,7 +20,10 @@ referee can overturn an automatic goal.
                replays/*.avi                          http://localhost:3000
 ```
 
-1. A broken IR beam that is clear again 1 s later opens an event (**Evaluating Evidence**).
+1. A broken IR beam that comes back on within 1 s opens an event (**Evaluating Evidence**),
+   even if the ball then bounces back onto the beam. A beam that stays broken for the whole
+   second (a ball on the line, a player standing there) is not a goal. "Back on" means for at
+   least 50 ms (`kClearMs` in `src/sensors.cpp`), so sensor flicker does not count.
 2. `true_goal` sends `goal` to goal_cam.py over UDP; goal_cam.py saves a replay clip
    and reports what the model saw around the trigger.
 3. The decision follows the table below. In **Awaiting Decision** the green and red LEDs

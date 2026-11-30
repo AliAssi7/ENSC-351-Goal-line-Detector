@@ -1137,21 +1137,47 @@ static void testBeamCheck()
     CHECK(check.update(beam2, 3200) == -1);
     CHECK(check.update(clear, 4200) == 1);
 
+    // The ball goes in (beam back on), then bounces back and rests on the beam:
+    // still a goal, reported at the 1 s check, and the resting ball is not a new event.
+    CHECK(check.update(clear, 4300) == -1);
+    CHECK(check.update(beam2, 4400) == -1);           // broken
+    CHECK(check.update(clear, 4600) == -1);           // ball past the beam
+    CHECK(check.update(clear, 4660) == -1);           // back on for 60 ms
+    CHECK(check.update(beam2, 4700) == -1);           // bounces back onto it
+    CHECK(check.update(beam2, 5399) == -1);
+    CHECK(check.update(beam2, 5400) == 1);
+    CHECK(check.brokenAt() == 4400);
+    for (int t = 5410; t < 7000; t += 10)
+        CHECK(check.update(beam2, t) == -1);
+    CHECK(check.update(clear, 7000) == -1);           // ball picked up: re-armed
+    CHECK(check.update(beam2, 7100) == -1);
+    CHECK(check.update(clear, 8100) == 1);
+
+    // A flicker shorter than 50 ms is not the ball getting past.
+    CHECK(check.update(clear, 8200) == -1);
+    CHECK(check.update(beam2, 8300) == -1);
+    CHECK(check.update(clear, 8500) == -1);
+    CHECK(check.update(clear, 8530) == -1);           // on for only 30 ms
+    CHECK(check.update(beam2, 8540) == -1);
+    CHECK(check.update(beam2, 9300) == -1);           // still broken at the 1 s check
+    CHECK(check.update(clear, 9400) == -1);           // waits for it to clear: no goal
+    CHECK(check.update(clear, 9500) == -1);
+
     // A beam blocked for over 5 s is ignored until it clears; the others still work.
     int stuck[3] = {0, 1, 1};
     int stuckAnd3[3] = {0, 1, 0};
-    CHECK(check.update(stuck, 5000) == -1);
-    CHECK(check.update(stuck, 6000) == -1);
-    CHECK(check.update(stuck, 10001) == -1);
+    CHECK(check.update(stuck, 10000) == -1);
+    CHECK(check.update(stuck, 11000) == -1);
+    CHECK(check.update(stuck, 15001) == -1);
     CHECK(check.stuck(0));
-    CHECK(check.update(stuckAnd3, 10100) == -1);
-    CHECK(check.update(stuck, 11100) == 2);
-    CHECK(check.update(clear, 11200) == -1);
+    CHECK(check.update(stuckAnd3, 15100) == -1);
+    CHECK(check.update(stuck, 16100) == 2);
+    CHECK(check.update(clear, 16200) == -1);
     CHECK(!check.stuck(0));
 
     // Unavailable beams never trigger.
     int missing[3] = {-1, -1, 1};
-    for (int t = 12000; t < 15000; t += 100)
+    for (int t = 17000; t < 20000; t += 100)
         CHECK(check.update(missing, t) == -1);
 }
 

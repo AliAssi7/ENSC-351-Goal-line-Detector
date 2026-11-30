@@ -9,10 +9,11 @@ namespace sensors {
 
 const int kBeams = 3;
 
-// The three-beam check: a broken beam that is clear again 1 s later is a
-// possible goal; a beam still blocked after 1 s is not, and the check waits
-// for it to clear. A beam blocked for over 5 s is ignored until it clears,
-// so one blocked or misaligned sensor cannot stop the others.
+// The three-beam check: a broken beam that comes back on within 1 s is a
+// possible goal, even if the ball then bounces back onto it. A beam that stays
+// broken for the whole second (a ball on the line, a player) is not, and the
+// check waits for it to clear. A beam blocked for over 5 s is ignored until it
+// clears, so one blocked or misaligned sensor cannot stop the others.
 class BeamCheck {
 public:
     // levels[i]: 1 = clear, 0 = blocked, -1 = unavailable.
@@ -27,6 +28,8 @@ private:
     Step step = Step::Armed;
     int beam = -1;
     long long brokenMs = 0;
+    long long clearSince = -1;   // while waiting: when the beam last came back on
+    bool cameBack = false;       // the beam was back on for at least kClearMs
     bool ignored[kBeams] = {};
 };
 
