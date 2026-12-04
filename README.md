@@ -267,3 +267,10 @@ npm test
 - An IR receiver that is disconnected reads as "clear" (pull-up), so it cannot be
   detected automatically; use `--test-` commands and the board log when setting up.
 - The buzzer uses software PWM, so its pitch can wobble slightly under heavy CPU load.
+
+## Team
+
+- Ali Assi ([@AliAssi7](https://github.com/AliAssi7))
+- Adeeb Tarzi ([@AdeebTarzi](https://github.com/AdeebTarzi))
+- Adrian Huaman
+- Victor Duong ([@bodoiduong](https://github.com/bodoiduong))
